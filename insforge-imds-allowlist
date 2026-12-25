@@ -1,0 +1,104 @@
+#!/bin/bash
+# insforge-imds-allowlist — let only the app container (and the legacy vector
+# log shipper) reach the EC2 instance metadata service; drop every other
+# container on this host's bridges.
+#
+# Rebuilds the INSFORGE-IMDS chain in the raw table from the containers'
+# current IPs: RETURN per allowed IP, then DROP, hooked from raw/PREROUTING for
+# traffic to 169.254.169.254. IPs change when a container is recreated, so
+# insforge-imds-allowlist.timer reruns this every minute and 15s after boot.
+# Host processes are not affected: their traffic goes through OUTPUT, not
+# PREROUTING.
+#
+# The rebuild is ONE iptables-restore --noflush transaction: declaring the
+# chain flushes it, the new rules and any hook fix-up follow, and the kernel
+# applies the batch atomically. There is never an empty or half-built chain
+# behind a live hook, and if the transaction fails the previous ruleset stays
+# in force and this exits non-zero.
+#
+# Kept separate from insforge-imds-guard on purpose: hosts carry older copies
+# of the guard in their checkouts, and an old guard's `install` overwrites
+# /usr/local/bin/insforge-imds-guard. This file lives at its own path, so such
+# a reinstall cannot leave the timer calling a verb that no longer exists.
+# Installed by `insforge-imds-guard install`.
+#
+# usage: insforge-imds-allowlist           rebuild the chain
+#        insforge-imds-allowlist remove    unhook and delete the chain
+#        insforge-imds-allowlist status    exit 0 if hooked once and ending in DROP
+set -euo pipefail
+CH=INSFORGE-IMDS
+IMDS=169.254.169.254/32
+APP=insforge
+ALLOW="insforge insforge-vector"
+HOOK=(PREROUTING -d "$IMDS" -j "$CH")
+HOOK_SPEC="${HOOK[*]}"
+LOCK=${INSFORGE_IMDS_ALLOWLIST_LOCK:-/run/insforge-imds-allowlist.lock}
+TAG=insforge-imds-allowlist
+ipt() { iptables -w 5 -t raw "$@"; }
+
+if [ "$(id -u)" != 0 ]; then exec sudo -n "$0" "$@"; fi
+
+hook_count() { ipt -S PREROUTING 2>/dev/null | grep -cxF -- "-A $HOOK_SPEC" || true; }
+
+status() {
+  local hooks last
+  hooks=$(hook_count)
+  last=$(ipt -S "$CH" 2>/dev/null | grep -- "^-A $CH " | tail -n 1 || true)
+  if [ "$hooks" = 1 ] && [ "$last" = "-A $CH -j DROP" ]; then
+    echo "$TAG: ACTIVE (hooked once, chain ends in DROP)"
+    return 0
+  fi
+  echo "$TAG: NOT ACTIVE (hooks=$hooks, last rule='${last:-none}')" >&2
+  return 1
+}
+
+case "${1:-}" in
+  remove)
+    while ipt -C "${HOOK[@]}" 2>/dev/null; do ipt -D "${HOOK[@]}"; done
+    if ipt -S "$CH" >/dev/null 2>&1; then ipt -F "$CH"; ipt -X "$CH"; fi
+    echo "$TAG: removed"; exit 0 ;;
+  status) status; exit $? ;;
+  "") ;;
+  *) echo "usage: insforge-imds-allowlist [remove|status]" >&2; exit 64 ;;
+esac
+
+# The timer and `insforge-imds-guard apply` can fire together. Serialise; a run
+# that cannot get the lock exits non-zero and the next timer tick retries.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK"
+  flock -w 10 9 || { echo "$TAG: lock busy, not rebuilding" >&2; exit 75; }
+fi
+
+# The runtime is the one that actually runs the app, not merely the first CLI
+# found: a host can have both installed. If neither runs the app, nothing is
+# allowed (the app is down, so nothing legitimate needs IMDS).
+rt=""
+for r in podman docker; do
+  command -v "$r" >/dev/null 2>&1 || continue
+  if [ -n "$("$r" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$APP" 2>/dev/null || true)" ]; then
+    rt=$r; break
+  fi
+done
+ips=""
+if [ -n "$rt" ]; then
+  for c in $ALLOW; do
+    for ip in $("$rt" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c" 2>/dev/null || true); do
+      [ -n "$ip" ] && ips="$ips $ip"
+    done
+  done
+fi
+
+hooks=$(hook_count)
+{
+  echo "*raw"
+  echo ":$CH - [0:0]"
+  for ip in $ips; do echo "-A $CH -s $ip/32 -j RETURN"; done
+  echo "-A $CH -j DROP"
+  if [ "$hooks" = 0 ]; then echo "-I $HOOK_SPEC"; fi
+  n=$hooks
+  while [ "$n" -gt 1 ]; do echo "-D $HOOK_SPEC"; n=$((n - 1)); done
+  echo "COMMIT"
+} | iptables-restore -w 5 --noflush || { echo "$TAG: iptables-restore failed; previous ruleset left in place" >&2; exit 1; }
+
+status >/dev/null || { echo "$TAG: rebuild did not produce the expected chain" >&2; exit 1; }
+echo "$TAG: IMDS allowed from:${ips:- none}${rt:+ ($rt)}"

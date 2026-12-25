@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-apply the INSFORGE-IMDS allowlist every minute and after boot
+Documentation=file:///home/ec2-user/insforge-standalone/insforge-imds-guard
+
+[Timer]
+OnBootSec=15
+OnUnitActiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

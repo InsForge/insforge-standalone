@@ -120,8 +120,8 @@ warn_if_locally_modified() {
   "${as_owner[@]}" rev-parse --git-dir >/dev/null 2>&1 || return 0
   # --untracked-files=all, because `git diff` does not report a file that was
   # never added — an untracked systemd/*.container would install silently.
-  [ -z "$("${as_owner[@]}" status --porcelain --untracked-files=all -- systemd insforge-ctl insforge-imds-guard insforge-imds-guard.service insforge-aws-creds insforge-aws-creds.service insforge-aws-creds.timer 2>/dev/null)" ] && return 0
-  echo "warning: $PROJECT_DIR has uncommitted changes under systemd/, insforge-ctl, insforge-imds-guard or insforge-aws-creds;" \
+  [ -z "$("${as_owner[@]}" status --porcelain --untracked-files=all -- systemd insforge-ctl insforge-imds-guard insforge-imds-guard.service insforge-imds-allowlist insforge-imds-allowlist.service insforge-imds-allowlist.timer insforge-aws-creds insforge-aws-creds.service insforge-aws-creds.timer 2>/dev/null)" ] && return 0
+  echo "warning: $PROJECT_DIR has uncommitted changes under systemd/, insforge-ctl, insforge-imds-guard/-allowlist or insforge-aws-creds;" \
        "installing them as root anyway" >&2
 }
 
