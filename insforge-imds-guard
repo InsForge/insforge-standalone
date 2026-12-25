@@ -72,7 +72,6 @@ ALLOW_UNITS="insforge-imds-allowlist.service insforge-imds-allowlist.timer"
 RULE=(PREROUTING -m mac --mac-source "$PG_MAC" -d "$IMDS" -m comment --comment "$TAG" -j DROP)
 APP_RULE=(PREROUTING -m mac --mac-source "$PG_MAC" -p tcp -m multiport --dports "$APP_PORTS"
           -m comment --comment "$TAG-app" -j DROP)
-ALLOW_HOOK=(PREROUTING -d "$IMDS" -j "$ALLOW_CHAIN")
 EBT_PORTS="7130 7131"
 ipt() { iptables -w 5 -t raw "$@"; }
 
@@ -88,7 +87,7 @@ usage: insforge-imds-guard <verb>
   allowlist rebuild the INSFORGE-IMDS chain from current container IPs
             (what the timer runs every minute)
   remove    delete every rule, the bridge table and the allowlist chain
-  status    exit 0 if all rules are present, 1 if not
+  status    exit 0 if every rule is present with the expected content, 1 if not
   verify    status, plus: the running postgres container carries the pinned
             MAC, and TCP connects from inside it to IMDS and to the app's
             port 7130 do not succeed
@@ -113,13 +112,13 @@ ebt_has() {
 }
 
 # The bridge-family copy of APP_RULE. nft where it exists (Ubuntu), otherwise
-# ebtables (AL2023 ships ebtables-nft, not nft). Returns 1 if neither exists:
-# on a host with br_netfilter the raw rule already covers bridged traffic, so
-# that is reported, not fatal.
+# ebtables (AL2023 ships ebtables-nft, not nft).
+# Returns 0 when the rule is in force, 1 when neither tool exists, 2 when the
+# tool exists but the rule could not be installed.
 bridge_apply() {
   if command -v nft >/dev/null 2>&1; then
-    # Declare-then-delete-then-define: atomic replace, idempotent.
-    nft -f - <<NFT
+    # Declare-then-delete-then-define in one nft batch: atomic, idempotent.
+    if ! nft -f - <<NFT
 table bridge $NFT_TABLE
 delete table bridge $NFT_TABLE
 table bridge $NFT_TABLE {
@@ -129,16 +128,24 @@ table bridge $NFT_TABLE {
   }
 }
 NFT
-    echo "$TAG: bridge rule set (nft bridge $NFT_TABLE)"
+    then
+      echo "$TAG: nft failed to load the bridge rule" >&2
+      return 2
+    fi
   elif command -v ebtables >/dev/null 2>&1; then
     local p
     for p in $EBT_PORTS; do
-      ebt_has "$p" || ebtables -t filter -I FORWARD -s "$PG_MAC" -p IPv4 --ip-proto tcp --ip-dport "$p" -j DROP
+      ebt_has "$p" && continue
+      ebtables -t filter -I FORWARD -s "$PG_MAC" -p IPv4 --ip-proto tcp --ip-dport "$p" -j DROP || {
+        echo "$TAG: ebtables failed to insert the bridge rule for port $p" >&2
+        return 2
+      }
     done
-    echo "$TAG: bridge rules set (ebtables FORWARD)"
   else
     return 1
   fi
+  bridge_status || { echo "$TAG: bridge rule not found after loading it" >&2; return 2; }
+  echo "$TAG: bridge rule in force ($(command -v nft >/dev/null 2>&1 && echo "nft bridge $NFT_TABLE" || echo "ebtables FORWARD"))"
 }
 
 bridge_remove() {
@@ -155,9 +162,12 @@ bridge_remove() {
   fi
 }
 
+# The rule itself, not just its table: an empty or stale table must not pass.
 bridge_status() {
-  if command -v nft >/dev/null 2>&1 && nft list table bridge "$NFT_TABLE" >/dev/null 2>&1; then
-    return 0
+  if command -v nft >/dev/null 2>&1; then
+    nft list chain bridge "$NFT_TABLE" forward 2>/dev/null \
+      | grep -qE "ether saddr $PG_MAC ip protocol tcp tcp dport \{ 7130, 7131 \} counter( packets [0-9]+ bytes [0-9]+)? drop"
+    return
   fi
   if command -v ebtables >/dev/null 2>&1; then
     local p
@@ -167,8 +177,9 @@ bridge_status() {
   return 1
 }
 
+BRNF_FILE=${INSFORGE_BRNF_FILE:-/proc/sys/net/bridge/bridge-nf-call-iptables}
 br_netfilter_on() {
-  [ "$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null)" = 1 ]
+  [ "$(cat "$BRNF_FILE" 2>/dev/null)" = 1 ]
 }
 
 ALLOWLIST_BIN=/usr/local/sbin/insforge-imds-allowlist
@@ -182,18 +193,24 @@ apply() {
   }
   ipt_insert "IMDS rule (raw/PREROUTING: $PG_MAC -> $IMDS DROP)" "${RULE[@]}"
   ipt_insert "app rule (raw/PREROUTING: $PG_MAC -> tcp/$APP_PORTS DROP)" "${APP_RULE[@]}"
-  if ! bridge_apply; then
+  local rc=0 brc=0
+  bridge_apply || brc=$?
+  if [ "$brc" != 0 ]; then
     if br_netfilter_on; then
-      echo "$TAG: no nft/ebtables; br_netfilter is on, so the raw app rule covers bridged traffic"
+      echo "$TAG: no bridge rule, but br_netfilter is on, so the raw app rule covers bridged traffic"
     else
-      echo "$TAG: WARNING no nft/ebtables and no br_netfilter; postgres can reach the app on the bridge" >&2
+      echo "$TAG: FAIL — no bridge rule and no br_netfilter; postgres can reach the app on the bridge" >&2
+      rc=1
     fi
   fi
-  if [ -x "$ALLOWLIST_RUN" ]; then
-    "$ALLOWLIST_RUN"
-  else
-    echo "$TAG: WARNING $ALLOWLIST_RUN missing; IMDS allowlist not applied (run install)" >&2
+  if [ ! -x "$ALLOWLIST_RUN" ]; then
+    echo "$TAG: FAIL — $ALLOWLIST_RUN missing; IMDS allowlist not applied (run install)" >&2
+    rc=1
+  elif ! "$ALLOWLIST_RUN"; then
+    echo "$TAG: FAIL — IMDS allowlist rebuild failed" >&2
+    rc=1
   fi
+  return $rc
 }
 
 remove() {
@@ -201,6 +218,10 @@ remove() {
   while ipt -C "${RULE[@]}" 2>/dev/null; do ipt -D "${RULE[@]}"; n=$((n + 1)); done
   while ipt -C "${APP_RULE[@]}" 2>/dev/null; do ipt -D "${APP_RULE[@]}"; n=$((n + 1)); done
   bridge_remove
+  # The timer would rebuild the chain within a minute. Stop it (not disable:
+  # this also runs as the unit's ExecStop at shutdown, and the timer must come
+  # back on boot). --no-block so it cannot wait on a shutdown transaction.
+  systemctl stop --no-block insforge-imds-allowlist.timer insforge-imds-allowlist.service >/dev/null 2>&1 || true
   if [ -x "$ALLOWLIST_RUN" ]; then "$ALLOWLIST_RUN" remove >/dev/null; fi
   echo "$TAG: removed $n raw rule(s), the bridge rules and the allowlist chain"
 }
@@ -224,10 +245,10 @@ status() {
   else
     echo "$TAG: NOT ACTIVE — postgres can reach the app on the bridge"; rc=1
   fi
-  if ipt -C "${ALLOW_HOOK[@]}" 2>/dev/null; then
-    echo "$TAG: ACTIVE (IMDS allowlist chain $ALLOW_CHAIN hooked)"
+  if [ -x "$ALLOWLIST_RUN" ] && "$ALLOWLIST_RUN" status >/dev/null 2>&1; then
+    echo "$TAG: ACTIVE (IMDS allowlist chain $ALLOW_CHAIN hooked once, ends in DROP)"
   else
-    echo "$TAG: NOT ACTIVE — IMDS allowlist not hooked; other containers can reach IMDS"; rc=1
+    echo "$TAG: NOT ACTIVE — IMDS allowlist missing or incomplete; other containers can reach IMDS"; rc=1
   fi
   return $rc
 }
