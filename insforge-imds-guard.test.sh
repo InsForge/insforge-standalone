@@ -129,7 +129,11 @@ cat > "$STUBS/nft" <<'STUB'
 #!/bin/bash
 case "$1 $2" in
   "-f -")         [ "$NFT_FAIL" = 1 ] && { cat >/dev/null; exit 1; }; cat > "$NFT_STATE" ;;
-  "list chain")   [ -f "$NFT_STATE" ] && cat "$NFT_STATE" ;;
+  "list chain")   [ -f "$NFT_STATE" ] || exit 1
+                  cat "$NFT_STATE"
+                  # A long tail after the rule, as a busy host prints: a reader
+                  # that stops at the first match makes this write fail (SIGPIPE).
+                  if [ "${NFT_LONG:-0}" = 1 ]; then yes '# filler' | head -n 200000 || exit 141; fi ;;
   "delete table") rm -f "$NFT_STATE" ;;
 esac
 STUB
@@ -233,6 +237,11 @@ chmod +x "$STUBS/ebtables"
 "$GUARD" remove >/dev/null
 [ ! -s "$EBT_STATE" ] && ok "ebtables: remove clears the bridge rules" || bad "ebtables left: $(cat "$EBT_STATE")"
 rm -f "$STUBS/ebtables"; mv "$STUBS/nft.off" "$STUBS/nft"
+
+# --- 5b. a long listing does not fake a missing rule (pipefail + grep -q) ----
+reset; "$GUARD" apply >/dev/null
+ok_runs=0; for _ in 1 2 3 4 5; do NFT_LONG=1 "$GUARD" status >/dev/null 2>&1 && ok_runs=$((ok_runs+1)); done
+[ "$ok_runs" = 5 ] && ok "status sees the bridge rule even when nft's listing is long" || bad "status missed the bridge rule $((5-ok_runs))/5 times with a long listing"
 
 # --- 6. failure paths fail closed --------------------------------------------
 reset; "$GUARD" apply >/dev/null
