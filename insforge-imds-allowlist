@@ -1,0 +1,74 @@
+#!/bin/bash
+# insforge-imds-allowlist — let only the app container (and the legacy vector
+# log shipper) reach the EC2 instance metadata service; drop every other
+# container on this host's bridges, deno included.
+#
+# Rebuilds the INSFORGE-IMDS chain in the raw table from the containers'
+# current IPs: RETURN per allowed IP, then DROP, hooked from raw/PREROUTING for
+# traffic to 169.254.169.254. IPs change when a container is recreated, so
+# insforge-imds-allowlist.timer reruns this every minute and 15s after boot.
+# Host processes are not affected: their traffic goes through OUTPUT, not
+# PREROUTING.
+#
+# Kept separate from insforge-imds-guard on purpose: hosts carry older copies
+# of the guard in their checkouts, and an old guard's `install` overwrites
+# /usr/local/bin/insforge-imds-guard. This file lives at its own path, so such
+# a reinstall cannot leave the timer calling a verb that no longer exists
+# (which would freeze the chain on stale IPs and cut the app off IMDS the next
+# time it is recreated). Installed by `insforge-imds-guard install`.
+#
+# usage: insforge-imds-allowlist           rebuild the chain
+#        insforge-imds-allowlist remove    unhook and delete the chain
+#        insforge-imds-allowlist status    exit 0 if the chain is hooked
+set -u
+CH=INSFORGE-IMDS
+IMDS=169.254.169.254/32
+ALLOW="insforge insforge-vector"
+HOOK=(PREROUTING -d "$IMDS" -j "$CH")
+ipt() { iptables -w 5 -t raw "$@"; }
+
+if [ "$(id -u)" != 0 ]; then exec sudo -n "$0" "$@"; fi
+
+# The timer and insforge-imds-guard apply can fire together; serialise them so
+# two rebuilds cannot interleave their flush and appends.
+LOCK=/run/insforge-imds-allowlist.lock
+if command -v flock >/dev/null 2>&1 && [ -z "${INSFORGE_IMDS_ALLOWLIST_LOCKED:-}" ]; then
+  if { exec 9>"$LOCK"; } 2>/dev/null; then flock -w 10 9 || true; fi
+fi
+
+case "${1:-}" in
+  remove)
+    while ipt -C "${HOOK[@]}" 2>/dev/null; do ipt -D "${HOOK[@]}"; done
+    ipt -F "$CH" 2>/dev/null; ipt -X "$CH" 2>/dev/null
+    echo "insforge-imds-allowlist: removed"; exit 0 ;;
+  status)
+    ipt -C "${HOOK[@]}" 2>/dev/null; exit $? ;;
+  "") ;;
+  *) echo "usage: insforge-imds-allowlist [remove|status]" >&2; exit 64 ;;
+esac
+
+rt=""
+for r in podman docker; do
+  command -v "$r" >/dev/null 2>&1 && "$r" ps -q >/dev/null 2>&1 && { rt=$r; break; }
+done
+ips=""
+if [ -n "$rt" ]; then
+  for c in $ALLOW; do
+    for ip in $("$rt" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c" 2>/dev/null); do
+      [ -n "$ip" ] && ips="$ips $ip"
+    done
+  done
+fi
+# With no runtime up yet the chain is DROP-only until the next run sees the
+# app; the app retries its credential fetch.
+ipt -N "$CH" 2>/dev/null || true
+ipt -F "$CH"
+for ip in $ips; do ipt -A "$CH" -s "$ip/32" -j RETURN; done
+ipt -A "$CH" -j DROP
+# Exactly one hook, never zero: insert if missing, then drop duplicates an
+# older run left behind.
+hooks() { ipt -S PREROUTING 2>/dev/null | grep -cxF -- "-A ${HOOK[*]}"; }
+[ "$(hooks)" -ge 1 ] || ipt -I "${HOOK[@]}"
+n=0
+while [ "$(hooks)" -gt 1 ] && [ $n -lt 20 ]; do ipt -D "${HOOK[@]}"; n=$((n + 1)); done
+echo "insforge-imds-allowlist: IMDS allowed from:${ips:- none}"

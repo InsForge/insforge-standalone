@@ -1,5 +1,5 @@
 [Unit]
-Description=Drop traffic from the InsForge Postgres container to the EC2 instance metadata service
+Description=Keep the InsForge Postgres container off the EC2 instance metadata service and the app ports
 Documentation=file:///home/ec2-user/insforge-standalone/insforge-imds-guard
 # The rule lives in the raw table, which neither dockerd nor netavark manages,
 # so it does not need the runtime up — only to be in place before the container

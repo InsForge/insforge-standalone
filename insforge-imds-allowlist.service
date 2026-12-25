@@ -1,0 +1,7 @@
+[Unit]
+Description=Rebuild the INSFORGE-IMDS allowlist from current container IPs
+Documentation=file:///home/ec2-user/insforge-standalone/insforge-imds-guard
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/insforge-imds-allowlist

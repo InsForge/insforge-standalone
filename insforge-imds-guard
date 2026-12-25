@@ -26,6 +26,22 @@
 # IPv4 only. The bridge networks here carry no IPv6, so fd00:ec2::254 is not
 # reachable from the container in the first place.
 #
+# Two more rules ride along:
+#
+#   Postgres -> app ports 7130/7131. The database has no reason to call the
+#   app (schedules use the public URL), and the app container is the one
+#   allowed onto IMDS, so Postgres must not be able to use it as a stepping
+#   stone. Dropped twice: in raw/PREROUTING, which sees routed traffic (the
+#   published host ports) and, where br_netfilter is loaded (AL2023/docker),
+#   bridged traffic too; and in the bridge family (nft, else ebtables), which
+#   sees container-to-container traffic on hosts without br_netfilter
+#   (Ubuntu/podman).
+#
+#   Any other container -> IMDS. insforge-imds-allowlist (installed and run
+#   from here, then every minute by its timer) lets only the app and the
+#   legacy vector log shipper reach IMDS; everything else on the bridges is
+#   dropped.
+#
 # Callers: the systemd unit (apply/remove), user-data and insforge-ctl
 # (install), and hands (status/verify). Needs root and self-elevates with
 # `sudo -n`, so one invocation works from ec2-user on AL2023 (blanket
@@ -43,9 +59,19 @@ UNIT=insforge-imds-guard.service
 INSTALLED=/usr/local/bin/insforge-imds-guard
 TAG=insforge-imds-guard
 
-# Matches and target of the single rule. -I, -C and -D all take this same
-# array, so the check can never look for a different rule than the insert made.
+# App container ports Postgres must not reach (API, dashboard).
+APP_PORTS=7130,7131
+ALLOW_CHAIN=INSFORGE-IMDS
+NFT_TABLE=insforge_imds_guard
+ALLOW_UNITS="insforge-imds-allowlist.service insforge-imds-allowlist.timer"
+
+# Matches and target of each rule. -I, -C and -D all take these same arrays,
+# so the check can never look for a different rule than the insert made.
 RULE=(PREROUTING -m mac --mac-source "$PG_MAC" -d "$IMDS" -m comment --comment "$TAG" -j DROP)
+APP_RULE=(PREROUTING -m mac --mac-source "$PG_MAC" -p tcp -m multiport --dports "$APP_PORTS"
+          -m comment --comment "$TAG-app" -j DROP)
+ALLOW_HOOK=(PREROUTING -d "$IMDS" -j "$ALLOW_CHAIN")
+EBT_PORTS="7130 7131"
 ipt() { iptables -w 5 -t raw "$@"; }
 
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
@@ -56,44 +82,152 @@ usage: insforge-imds-guard <verb>
 
   install   copy this script and its unit into place, enable the unit, apply
             (run it from the insforge-standalone checkout; idempotent)
-  apply     insert the drop rule if it is absent
-  remove    delete the drop rule
-  status    exit 0 if the rule is present, 1 if not
+  apply     insert the drop rules if absent and rebuild the IMDS allowlist
+  allowlist rebuild the INSFORGE-IMDS chain from current container IPs
+            (what the timer runs every minute)
+  remove    delete every rule, the bridge table and the allowlist chain
+  status    exit 0 if all rules are present, 1 if not
   verify    status, plus: the running postgres container carries the pinned
-            MAC, and a TCP connect to IMDS from inside it does not succeed
+            MAC, and TCP connects from inside it to IMDS and to the app's
+            port 7130 do not succeed
 USAGE
   exit 64
 }
 
+ipt_insert() {   # ipt_insert <description> <rule...>
+  local what=$1; shift
+  if ipt -C "$@" 2>/dev/null; then
+    echo "$TAG: $what already present"
+  else
+    ipt -I "$@"
+    echo "$TAG: $what inserted"
+  fi
+}
+
+# ebtables-nft has no -C, so presence is read from the listing.
+ebt_has() {
+  ebtables -t filter -L FORWARD 2>/dev/null \
+    | grep -qxF -- "-p IPv4 -s $PG_MAC --ip-proto tcp --ip-dport $1 -j DROP"
+}
+
+# The bridge-family copy of APP_RULE. nft where it exists (Ubuntu), otherwise
+# ebtables (AL2023 ships ebtables-nft, not nft). Returns 1 if neither exists:
+# on a host with br_netfilter the raw rule already covers bridged traffic, so
+# that is reported, not fatal.
+bridge_apply() {
+  if command -v nft >/dev/null 2>&1; then
+    # Declare-then-delete-then-define: atomic replace, idempotent.
+    nft -f - <<NFT
+table bridge $NFT_TABLE
+delete table bridge $NFT_TABLE
+table bridge $NFT_TABLE {
+  chain forward {
+    type filter hook forward priority -200; policy accept;
+    ether saddr $PG_MAC ip protocol tcp tcp dport { 7130, 7131 } counter drop comment "$TAG-app"
+  }
+}
+NFT
+    echo "$TAG: bridge rule set (nft bridge $NFT_TABLE)"
+  elif command -v ebtables >/dev/null 2>&1; then
+    local p
+    for p in $EBT_PORTS; do
+      ebt_has "$p" || ebtables -t filter -I FORWARD -s "$PG_MAC" -p IPv4 --ip-proto tcp --ip-dport "$p" -j DROP
+    done
+    echo "$TAG: bridge rules set (ebtables FORWARD)"
+  else
+    return 1
+  fi
+}
+
+bridge_remove() {
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table bridge "$NFT_TABLE" 2>/dev/null || true
+  fi
+  if command -v ebtables >/dev/null 2>&1; then
+    local p
+    for p in $EBT_PORTS; do
+      while ebt_has "$p"; do
+        ebtables -t filter -D FORWARD -s "$PG_MAC" -p IPv4 --ip-proto tcp --ip-dport "$p" -j DROP || break
+      done
+    done
+  fi
+}
+
+bridge_status() {
+  if command -v nft >/dev/null 2>&1 && nft list table bridge "$NFT_TABLE" >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v ebtables >/dev/null 2>&1; then
+    local p
+    for p in $EBT_PORTS; do ebt_has "$p" || return 1; done
+    return 0
+  fi
+  return 1
+}
+
+br_netfilter_on() {
+  [ "$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null)" = 1 ]
+}
+
+ALLOWLIST_BIN=/usr/local/sbin/insforge-imds-allowlist
+# Where apply/remove run it from; overridable so the test can point at the
+# checkout copy (sudo -n drops the environment, so not on a real host).
+ALLOWLIST_RUN=${INSFORGE_IMDS_ALLOWLIST:-$ALLOWLIST_BIN}
 apply() {
   command -v iptables >/dev/null 2>&1 || {
     echo "$TAG: iptables not found; postgres can reach IMDS on this host" >&2
     exit 1
   }
-  if ipt -C "${RULE[@]}" 2>/dev/null; then
-    echo "$TAG: rule already present"
+  ipt_insert "IMDS rule (raw/PREROUTING: $PG_MAC -> $IMDS DROP)" "${RULE[@]}"
+  ipt_insert "app rule (raw/PREROUTING: $PG_MAC -> tcp/$APP_PORTS DROP)" "${APP_RULE[@]}"
+  if ! bridge_apply; then
+    if br_netfilter_on; then
+      echo "$TAG: no nft/ebtables; br_netfilter is on, so the raw app rule covers bridged traffic"
+    else
+      echo "$TAG: WARNING no nft/ebtables and no br_netfilter; postgres can reach the app on the bridge" >&2
+    fi
+  fi
+  if [ -x "$ALLOWLIST_RUN" ]; then
+    "$ALLOWLIST_RUN"
   else
-    ipt -I "${RULE[@]}"
-    echo "$TAG: rule inserted (raw/PREROUTING: $PG_MAC -> $IMDS DROP)"
+    echo "$TAG: WARNING $ALLOWLIST_RUN missing; IMDS allowlist not applied (run install)" >&2
   fi
 }
 
 remove() {
   local n=0
-  while ipt -C "${RULE[@]}" 2>/dev/null; do
-    ipt -D "${RULE[@]}"
-    n=$((n + 1))
-  done
-  echo "$TAG: removed $n rule(s)"
+  while ipt -C "${RULE[@]}" 2>/dev/null; do ipt -D "${RULE[@]}"; n=$((n + 1)); done
+  while ipt -C "${APP_RULE[@]}" 2>/dev/null; do ipt -D "${APP_RULE[@]}"; n=$((n + 1)); done
+  bridge_remove
+  if [ -x "$ALLOWLIST_RUN" ]; then "$ALLOWLIST_RUN" remove >/dev/null; fi
+  echo "$TAG: removed $n raw rule(s), the bridge rules and the allowlist chain"
 }
 
 status() {
+  local rc=0
   if ipt -C "${RULE[@]}" 2>/dev/null; then
     echo "$TAG: ACTIVE (raw/PREROUTING drops $PG_MAC -> $IMDS)"
-    return 0
+  else
+    echo "$TAG: NOT ACTIVE — postgres can reach IMDS"; rc=1
   fi
-  echo "$TAG: NOT ACTIVE — postgres can reach IMDS"
-  return 1
+  if ipt -C "${APP_RULE[@]}" 2>/dev/null; then
+    echo "$TAG: ACTIVE (raw/PREROUTING drops $PG_MAC -> tcp/$APP_PORTS)"
+  else
+    echo "$TAG: NOT ACTIVE — postgres can reach the app on the host ports"; rc=1
+  fi
+  if bridge_status; then
+    echo "$TAG: ACTIVE (bridge drops $PG_MAC -> tcp/$APP_PORTS)"
+  elif br_netfilter_on; then
+    echo "$TAG: no bridge rule, but br_netfilter is on (raw rule covers bridged traffic)"
+  else
+    echo "$TAG: NOT ACTIVE — postgres can reach the app on the bridge"; rc=1
+  fi
+  if ipt -C "${ALLOW_HOOK[@]}" 2>/dev/null; then
+    echo "$TAG: ACTIVE (IMDS allowlist chain $ALLOW_CHAIN hooked)"
+  else
+    echo "$TAG: NOT ACTIVE — IMDS allowlist not hooked; other containers can reach IMDS"; rc=1
+  fi
+  return $rc
 }
 
 # Which CLI owns the postgres container on this box. Same answer as
@@ -136,6 +270,16 @@ verify() {
   else
     echo "$TAG: $CONTAINER cannot connect to IMDS"
   fi
+  # Same probe against the app's API port, by its network alias. A refused
+  # connect would also fail here, which is why the IMDS probe above and the
+  # rule check in status carry the weight; this one catches a missing bridge
+  # rule, where the connect would otherwise succeed.
+  if "$rt" exec "$CONTAINER" timeout 3 bash -c "exec 3<>/dev/tcp/insforge/7130" 2>/dev/null; then
+    echo "$TAG: FAIL — $CONTAINER connected to insforge:7130" >&2
+    rc=1
+  else
+    echo "$TAG: $CONTAINER cannot connect to insforge:7130"
+  fi
   return $rc
 }
 
@@ -148,8 +292,16 @@ do_install() {
   }
   [ "$SELF" = "$INSTALLED" ] || install -m 0755 "$SELF" "$INSTALLED"
   install -m 0644 "$src_dir/$UNIT" "/etc/systemd/system/$UNIT"
+  [ -f "$src_dir/insforge-imds-allowlist" ] || { echo "$TAG: insforge-imds-allowlist not found next to $SELF" >&2; exit 1; }
+  install -m 0755 "$src_dir/insforge-imds-allowlist" "$ALLOWLIST_BIN"
+  local u
+  for u in $ALLOW_UNITS; do
+    [ -f "$src_dir/$u" ] || { echo "$TAG: $u not found next to $SELF" >&2; exit 1; }
+    install -m 0644 "$src_dir/$u" "/etc/systemd/system/$u"
+  done
   systemctl daemon-reload
   systemctl enable --now "$UNIT"
+  systemctl enable --now insforge-imds-allowlist.timer
   # enable --now is a no-op on a unit that is already active, so apply directly
   # too: a changed rule spec then lands now instead of on the next boot.
   apply
@@ -167,6 +319,7 @@ fi
 case "$verb" in
   install) do_install ;;
   apply)   apply ;;
+  allowlist) exec "$ALLOWLIST_RUN" ;;
   remove)  remove ;;
   status)  status ;;
   verify)  verify ;;
