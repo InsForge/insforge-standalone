@@ -23,6 +23,13 @@
  *      reach, the instance metadata service included, with no credentials at
  *      all. Only a well-formed function slug is let through.
  *
+ *      The same proxy follows redirects, replaying the caller's method and
+ *      headers. A deployed function that answers "307 Location: http://
+ *      169.254.169.254/latest/api/token" therefore walks the application onto
+ *      the metadata service too. The inbound gate cannot see that hop, so the
+ *      patch also watches the application's outgoing requests: a redirect that
+ *      a function hands the proxy is followed only to a public address.
+ *
  *   4. POST /api/auth/admin/sessions signs in with ADMIN_EMAIL and
  *      ADMIN_PASSWORD, which every cloud instance is provisioned with and the
  *      cloud never uses: the dashboard signs in through
@@ -33,8 +40,12 @@
  */
 
 const crypto = require('crypto');
+const dns = require('dns');
 const http = require('http');
+const https = require('https');
+const net = require('net');
 const url = require('url');
+const { AsyncLocalStorage } = require('async_hooks');
 
 const PATCH_VERSION = '2';
 const IDENTITY_TOKEN_TYPE = 'shared_oauth_identity';
@@ -51,6 +62,38 @@ const FUNCTION_PROXY_PREFIX = 'functions';
 const FUNCTION_SLUG_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
 const consumedAssertions = new Map();
+
+// Set for the life of one /functions/:slug request, so an outgoing request can
+// be tied to the proxy call that caused it and to nothing else the app does.
+const functionProxyContext = new AsyncLocalStorage();
+
+// Where a redirect from a function must not lead: this host, the instance
+// metadata service, the container network, the VPC. Everything a caller could
+// not have reached by sending the request themselves.
+const NON_PUBLIC = new net.BlockList();
+for (const [prefix, bits] of [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['224.0.0.0', 3],
+]) {
+  NON_PUBLIC.addSubnet(prefix, bits, 'ipv4');
+}
+for (const [prefix, bits] of [
+  ['::', 127],
+  ['64:ff9b::', 96],
+  ['fc00::', 7],
+  ['fe80::', 10],
+  ['ff00::', 8],
+]) {
+  NON_PUBLIC.addSubnet(prefix, bits, 'ipv6');
+}
 
 /**
  * Express routes case-insensitively and tolerates a trailing slash, so the gate has
@@ -242,6 +285,194 @@ function gateSharedCallback(req, rawState) {
   return null;
 }
 
+/**
+ * An IPv4-mapped IPv6 address is judged as the IPv4 address it carries:
+ * "::ffff:169.254.169.254" is the metadata service.
+ */
+function isPublicAddress(address) {
+  const family = net.isIP(address);
+  if (family === 4) {
+    return !NON_PUBLIC.check(address, 'ipv4');
+  }
+  if (family === 6) {
+    return !NON_PUBLIC.check(address, 'ipv6');
+  }
+  return false;
+}
+
+/**
+ * dns.lookup that fails when any answer is a non-public address. The socket
+ * connects to what this returns, so the address checked is the address used and
+ * a name that resolves differently a moment later gains nothing.
+ */
+function publicOnlyLookup(hostname, options, callback) {
+  if (typeof options === 'function') {
+    callback = options;
+    options = {};
+  }
+  dns.lookup(hostname, options, (error, address, family) => {
+    if (error) {
+      callback(error);
+      return;
+    }
+    const answers = Array.isArray(address) ? address.map((entry) => entry.address) : [address];
+    if (!answers.length || !answers.every(isPublicAddress)) {
+      callback(redirectRefused(hostname));
+      return;
+    }
+    callback(null, address, family);
+  });
+}
+
+function redirectRefused(host) {
+  console.warn('[security-patch] refused a function redirect to', JSON.stringify(String(host).slice(0, 200)));
+  const error = new Error('redirect from a function to a non-public address was refused');
+  error.code = 'ERR_INSFORGE_REDIRECT_REFUSED';
+  return error;
+}
+
+/**
+ * The URL an http.request / https.request call is about to fetch, from either
+ * calling form: (url[, options][, callback]) or (options[, callback]).
+ */
+function outgoingUrl(args, defaultProtocol) {
+  const first = args[0];
+  try {
+    if (typeof first === 'string' || first instanceof URL) {
+      return new URL(String(first));
+    }
+    if (!first || typeof first !== 'object') {
+      return null;
+    }
+    const protocol = first.protocol || defaultProtocol;
+    const host = first.hostname || first.host || 'localhost';
+    const authority = net.isIPv6(host) ? `[${host}]` : host;
+    const port = first.port ? `:${first.port}` : '';
+    return new URL(`${protocol}//${authority}${port}${first.path || '/'}`);
+  } catch (error) {
+    return null;
+  }
+}
+
+function withOptions(args, extra) {
+  const rest = args.slice();
+  const first = rest[0];
+  if (typeof first === 'string' || first instanceof URL) {
+    if (rest[1] && typeof rest[1] === 'object') {
+      rest[1] = { ...rest[1], ...extra };
+    } else {
+      rest.splice(1, 0, extra);
+    }
+    return rest;
+  }
+  rest[0] = { ...first, ...extra };
+  return rest;
+}
+
+/**
+ * Remember where a response redirects, so the request that follows it can be
+ * recognised. Prepended: a callback handed to http.request is already
+ * listening by the time this runs, and the target has to be known before any
+ * listener acts on the redirect.
+ */
+function trackRedirect(request, target, context) {
+  request.prependListener('response', (response) => {
+    const location = response.headers && response.headers.location;
+    context.redirect = null;
+    if (response.statusCode >= 300 && response.statusCode < 400 && typeof location === 'string') {
+      try {
+        context.redirect = new URL(location, target).href;
+      } catch (error) {
+        // Not a URL the caller can follow either.
+      }
+    }
+  });
+}
+
+/**
+ * Wrap http.request / https.request / .get. Outside a function proxy request
+ * this is a pass-through. Inside one it leaves alone everything up to and
+ * including the call to the function itself, then holds each request that
+ * follows a redirect in that chain to the runtime's own origin or a public
+ * address. The application's other traffic, including its own calls to the
+ * metadata service for AWS credentials, is never in that chain.
+ */
+function guardOutgoing(original, defaultProtocol) {
+  return function guardedRequest(...args) {
+    const context = functionProxyContext.getStore();
+    if (!context) {
+      return original.apply(this, args);
+    }
+
+    const target = outgoingUrl(args, defaultProtocol);
+    if (!target) {
+      return original.apply(this, args);
+    }
+
+    if (!context.runtimeOrigin) {
+      if (target.pathname !== '/' + context.slug) {
+        return original.apply(this, args);
+      }
+      context.runtimeOrigin = target.origin;
+      const request = original.apply(this, args);
+      trackRedirect(request, target, context);
+      return request;
+    }
+
+    if (context.redirect !== target.href) {
+      return original.apply(this, args);
+    }
+    context.redirect = null;
+
+    let request;
+    if (target.origin === context.runtimeOrigin) {
+      request = original.apply(this, args);
+    } else {
+      const host = target.hostname.replace(/^\[|\]$/g, '');
+      if (net.isIP(host) && !isPublicAddress(host)) {
+        throw redirectRefused(host);
+      }
+      // A fresh connection, so the lookup below always runs: a pooled socket
+      // would be reused without one.
+      request = original.apply(this, withOptions(args, { lookup: publicOnlyLookup, agent: false }));
+    }
+    trackRedirect(request, target, context);
+    return request;
+  };
+}
+
+function installOutgoingGuard() {
+  for (const [module, protocol] of [
+    [http, 'http:'],
+    [https, 'https:'],
+  ]) {
+    module.request = guardOutgoing(module.request, protocol);
+    // .get calls the module's internal request, not the property replaced above.
+    const guardedRequest = module.request;
+    module.get = function get(...args) {
+      const request = guardedRequest.apply(this, args);
+      request.end();
+      return request;
+    };
+  }
+}
+
+/**
+ * The slug when this is a /functions/:slug request the gate lets through.
+ */
+function proxiedFunctionSlug(req) {
+  const segments = pathSegments(req.url);
+  if (segments.length !== 2 || segments[0].toLowerCase() !== FUNCTION_PROXY_PREFIX) {
+    return null;
+  }
+  try {
+    const slug = decodeURIComponent(segments[1]);
+    return FUNCTION_SLUG_PATTERN.test(slug) ? slug : null;
+  } catch (error) {
+    return null;
+  }
+}
+
 function refuse(res, status, message) {
   if (res.headersSent) {
     return;
@@ -337,6 +568,7 @@ try {
 }
 
 function installGate() {
+  installOutgoingGuard();
   const originalCreateServer = http.createServer;
   http.createServer = function createServer(...args) {
     const listener = typeof args[args.length - 1] === 'function' ? args.pop() : null;
@@ -357,9 +589,20 @@ function installGate() {
         refuse(res, 500, 'Internal Server Error');
         return;
       }
-      if (!handled) {
-        listener.call(this, req, res);
+      if (handled) {
+        return;
       }
+      const slug = proxiedFunctionSlug(req);
+      if (slug) {
+        functionProxyContext.run({ slug, runtimeOrigin: null, redirect: null }, () =>
+          listener.call(this, req, res),
+        );
+        return;
+      }
+      listener.call(this, req, res);
     });
   };
 }
+
+// For the test file. Nothing in the container requires this module by name.
+module.exports = { isPublicAddress };

@@ -6,7 +6,7 @@
  */
 process.env.JWT_SECRET = 'test-project-secret';
 process.env.PROJECT_ID = 'project-under-test';
-require('./insforge-security-patch.cjs');
+const patch = require('./insforge-security-patch.cjs');
 
 const http = require('http');
 const crypto = require('crypto');
@@ -29,9 +29,63 @@ const claims = (o = {}) => ({ type: 'shared_oauth_identity', projectId: 'project
   provider: 'github', sid: SID, identity: IDENTITY, jti: crypto.randomUUID(),
   iat: now(), exp: now() + 120, ...o });
 
-// The "application" underneath: records what URL it was handed.
+// The functions runtime: a function that answers, and functions that redirect.
+const RUNTIME = 'http://127.0.0.1:18081';
+const INTERNAL = 'http://127.0.0.1:18082';
+const REDIRECTS = {
+  '/r-internal': [307, `${INTERNAL}/latest/api/token`],
+  '/r-name': [307, 'http://localhost:18082/x'],
+  '/r-metadata': [307, 'http://169.254.169.254/latest/api/token'],
+  '/r-mapped': [307, 'http://[::ffff:7f00:1]:18082/x'],
+  '/r-decimal': [307, 'http://2130706433:18082/x'],
+  '/r-same': [302, '/r-ok'],
+  '/r-chain': [302, '/r-internal'],
+};
+http.createServer((req, res) => {
+  const redirect = REDIRECTS[req.url];
+  if (redirect) { res.writeHead(redirect[0], { Location: redirect[1] }); res.end(); return; }
+  res.end('FUNCTION');
+}).listen(18081).unref();
+
+// Stands in for what a redirect must not reach: the metadata service, a sibling container.
+let internalHits = 0;
+http.createServer((req, res) => { internalHits++; res.end('INTERNAL'); }).listen(18082).unref();
+
+// Follows redirects the way node-fetch does: a new request, issued from the
+// response handler of the one that redirected.
+function follow(target, method, hops = 0) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(target, { method, timeout: 2000 }, (res) => {
+      const location = res.headers.location;
+      if (res.statusCode >= 300 && res.statusCode < 400 && location && hops < 5) {
+        res.resume();
+        resolve(follow(new URL(location, target).href, method, hops + 1));
+        return;
+      }
+      let body = ''; res.on('data', (c) => body += c); res.on('end', () => resolve(body));
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// The "application" underneath: records what URL it was handed. Slugs starting
+// "r-" are proxied to the runtime as the real /functions/:slug handler does;
+// /elsewhere/ makes the identical outgoing call from a route that is not the proxy.
 let seen = null;
-const server = http.createServer((req, res) => { seen = req.url; res.writeHead(200); res.end('APP'); });
+const server = http.createServer((req, res) => {
+  seen = req.url;
+  const proxied = /^\/(functions|elsewhere)\/(r-[a-z]+)$/.exec(req.url);
+  if (proxied) {
+    Promise.resolve()
+      .then(() => follow(`${RUNTIME}/${proxied[2]}`, req.method))
+      .then((body) => { res.writeHead(200); res.end(body); },
+            () => { res.writeHead(502); res.end('PROXY-FAILED'); });
+    return;
+  }
+  res.writeHead(200); res.end('APP');
+});
 
 function get(path, method = 'GET') {
   return new Promise((resolve) => {
@@ -202,6 +256,50 @@ server.listen(18080, async () => {
   seen = null;
   r = await get(`http://project.invalid/api/auth/oauth/shared/callback/${STATE}?success=true&payload=${forged}`);
   check('callback gate covers an absolute-form target', r.status !== 200 && seen === null, `status=${r.status}`);
+
+  // A function that redirects the proxy somewhere the caller could not go.
+  for (const slug of ['r-internal', 'r-name', 'r-metadata', 'r-mapped', 'r-decimal', 'r-chain']) {
+    for (const method of ['GET', 'PUT']) {
+      internalHits = 0;
+      r = await get(`/functions/${slug}`, method);
+      check(`function redirect is not followed: ${method} ${slug}`,
+        r.status === 502 && internalHits === 0, `status=${r.status} hits=${internalHits}`);
+    }
+  }
+
+  r = await get('/functions/r-ok');
+  check('a function that answers is proxied', r.status === 200 && r.body === 'FUNCTION', `status=${r.status}`);
+  r = await get('/functions/r-same');
+  check('a redirect within the runtime is followed', r.status === 200 && r.body === 'FUNCTION', `status=${r.status}`);
+
+  // Twice: the first refusal must not leave anything behind that lets the second through.
+  for (let i = 0; i < 2; i++) {
+    internalHits = 0;
+    r = await get('/functions/r-internal');
+    check(`refused again on a later request (${i + 1})`, r.status === 502 && internalHits === 0, `status=${r.status}`);
+  }
+
+  // The guard is for the proxy route only: the application's other requests,
+  // its own calls to the metadata service among them, are not its business.
+  internalHits = 0;
+  r = await get('/elsewhere/r-internal');
+  check('the same redirect outside the proxy route is untouched',
+    r.status === 200 && r.body === 'INTERNAL' && internalHits === 1, `status=${r.status} hits=${internalHits}`);
+
+  const mixed = await Promise.all(Array.from({ length: 30 }, (_, i) =>
+    get(['/functions/r-chain', '/functions/r-same', '/elsewhere/r-internal'][i % 3])));
+  check('concurrent requests keep their own verdicts',
+    mixed.every((m, i) => m.status === [502, 200, 200][i % 3] && m.body === ['PROXY-FAILED', 'FUNCTION', 'INTERNAL'][i % 3]),
+    mixed.map((m) => m.status).join(','));
+
+  for (const address of ['169.254.169.254', '::ffff:169.254.169.254', '::ffff:a9fe:a9fe', 'fd00:ec2::254',
+    '127.0.0.1', '::1', '0.0.0.0', '::', '10.1.2.3', '172.18.0.3', '192.168.1.1', '100.64.0.1', 'fe80::1',
+    '64:ff9b::a9fe:a9fe', '224.0.0.1', '255.255.255.255', 'example.com', '']) {
+    check(`not a public address: ${JSON.stringify(address)}`, patch.isPublicAddress(address) === false);
+  }
+  for (const address of ['8.8.8.8', '172.32.0.1', '169.253.255.255', '2606:4700::1111']) {
+    check(`a public address: ${address}`, patch.isPublicAddress(address) === true);
+  }
 
   r = await get('/api/health');
   check('health advertises the patch', r.patch === '2', `header=${r.patch}`);
