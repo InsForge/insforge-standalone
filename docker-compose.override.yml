@@ -1,6 +1,7 @@
-# Security patch for images built before the shared-OAuth fix. Loaded ahead of
-# the application so the gate applies whatever image tag INSFORGE_OSS_VER pins.
-# Remove once every project runs an image that carries the fix itself.
+# Security patch: gates requests ahead of the application, so it applies
+# whatever image tag INSFORGE_OSS_VER pins. It covers holes fixed in later
+# images (shared OAuth, the /functions SSRF) and also refuses admin password
+# sign-in, which the cloud never uses. Keep it for as long as that ban is wanted.
 services:
   insforge:
     volumes:

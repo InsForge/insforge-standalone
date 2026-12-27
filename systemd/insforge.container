@@ -20,8 +20,9 @@ Network=insforge.network
 PublishPort=7130:7130
 PublishPort=7131:7131
 EnvironmentFile=/etc/insforge/insforge.env
-# Security patch for images built before the shared-OAuth fix; gates requests
-# ahead of the application. Remove once every project runs an image with the fix.
+# Security patch: gates requests ahead of the application. Covers holes fixed
+# in later images and refuses admin password sign-in, which the cloud never uses.
+# Keep it for as long as that ban is wanted.
 Volume=/home/ec2-user/insforge-standalone/security-patch/insforge-security-patch.cjs:/security-patch/insforge-security-patch.cjs:ro
 Environment="NODE_OPTIONS=--require /security-patch/insforge-security-patch.cjs"
 LogDriver=journald
