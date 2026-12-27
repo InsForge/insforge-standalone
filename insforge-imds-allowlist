@@ -75,8 +75,16 @@ fi
 # waiting for the guard. Neither times out, and the host comes up with no
 # containers. So docker is only asked once its unit is active (a daemon that
 # is not running has no containers to allow anyway), and every runtime call is
-# bounded in case the daemon is up but not answering. No answer is treated as
-# "does not run the app": nothing is allowed, and the next timer tick retries.
+# bounded in case the daemon is up but not answering.
+#
+# A call that runs out of time is not an answer. On a host that is thrashing,
+# `docker inspect` can take half a minute while the app is perfectly alive, and
+# reading that as "the app is gone" would cut it off from IMDS for as long as
+# the load lasts. So a run that got no answer leaves the chain as the last good
+# run built it and exits 75; the next tick retries. Two limits keep that from
+# becoming a way to hold a stale address open: with no valid chain to keep, the
+# chain is built DROP-only, and after KEEP_RUNS unanswered runs in a row it is
+# rebuilt from what little is known, which is nothing.
 RT_TIMEOUT=${INSFORGE_IMDS_RUNTIME_TIMEOUT:-10}
 # timeout(1) reads 0 as "no limit", which would bring the deadlock back.
 [ "$RT_TIMEOUT" -gt 0 ] 2>/dev/null || RT_TIMEOUT=10
@@ -85,8 +93,22 @@ runtime_up() {
   command -v systemctl >/dev/null 2>&1 || return 0
   systemctl is-active --quiet docker.service
 }
+KEEP_RUNS=${INSFORGE_IMDS_KEEP_RUNS:-5}
+[ "$KEEP_RUNS" -ge 0 ] 2>/dev/null || KEEP_RUNS=5
+UNANSWERED=${LOCK%.lock}.unanswered
+# -k: a CLI that does not die on SIGTERM is killed two seconds later. Without
+# it timeout(1) waits for the child for ever and the bound is no bound.
 ask() {
-  if command -v timeout >/dev/null 2>&1; then timeout "$RT_TIMEOUT" "$@"; else "$@"; fi
+  if command -v timeout >/dev/null 2>&1; then timeout -k 2 "$RT_TIMEOUT" "$@"; else "$@"; fi
+}
+# lookup <runtime> <format> <container>: the answer in REPLY, empty when the
+# container does not exist. Sets unanswered=1 when the runtime ran out of time
+# (124 from timeout, 137 if it had to be killed).
+unanswered=0
+lookup() {
+  local rc=0
+  REPLY=$(ask "$1" inspect -f "$2" "$3" 2>/dev/null) || rc=$?
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then unanswered=1; REPLY=""; fi
 }
 
 # The runtime is the one that actually runs the app, not merely the first CLI
@@ -96,17 +118,32 @@ rt=""
 for r in podman docker; do
   command -v "$r" >/dev/null 2>&1 || continue
   runtime_up "$r" || continue
-  if [ -n "$(ask "$r" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$APP" 2>/dev/null || true)" ]; then
-    rt=$r; break
-  fi
+  lookup "$r" '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$APP"
+  if [ -n "$REPLY" ]; then rt=$r; break; fi
 done
 ips=""
 if [ -n "$rt" ]; then
   for c in $ALLOW; do
-    for ip in $(ask "$rt" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c" 2>/dev/null || true); do
-      [ -n "$ip" ] && ips="$ips $ip"
-    done
+    lookup "$rt" '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c"
+    for ip in $REPLY; do ips="$ips $ip"; done
   done
+fi
+
+if [ "$unanswered" = 1 ]; then
+  runs=$(( $(cat "$UNANSWERED" 2>/dev/null || echo 0) + 1 )) 2>/dev/null || runs=1
+  # The count is part of the condition: if it cannot be written the limit
+  # cannot be enforced, so the chain is not kept.
+  if [ "$runs" -le "$KEEP_RUNS" ] && status >/dev/null 2>&1 && echo "$runs" 2>/dev/null > "$UNANSWERED"; then
+    echo "$TAG: the container runtime did not answer within ${RT_TIMEOUT}s; previous allowlist kept ($runs of $KEEP_RUNS)" >&2
+    exit 75
+  fi
+  # Nothing to keep, or kept for long enough: fall closed. What was learned
+  # before the runtime went quiet is dropped too, so a half answer cannot
+  # allow the log shipper while the app is left out.
+  ips=""; rt=""
+  echo "$TAG: the container runtime did not answer within ${RT_TIMEOUT}s; allowing nobody" >&2
+else
+  rm -f "$UNANSWERED"
 fi
 
 hooks=$(hook_count)
