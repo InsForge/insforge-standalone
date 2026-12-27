@@ -40,7 +40,13 @@ const REDIRECTS = {
   '/r-decimal': [307, 'http://2130706433:18082/x'],
   '/r-same': [302, '/r-ok'],
   '/r-chain': [302, '/r-internal'],
+  // Resolves only under the lookup the public-host checks install below.
+  '/r-public': [302, 'http://public.example:18082/x'],
+  '/r-rebound': [302, 'http://public.example:18082/x'],
 };
+// What the stub application proxies to, by slug. A fixed table, so the URL it
+// requests is never built from the request it received.
+const FUNCTION_URLS = new Map(['/r-ok', ...Object.keys(REDIRECTS)].map((path) => [path.slice(1), RUNTIME + path]));
 http.createServer((req, res) => {
   const redirect = REDIRECTS[req.url];
   if (redirect) { res.writeHead(redirect[0], { Location: redirect[1] }); res.end(); return; }
@@ -77,9 +83,10 @@ let seen = null;
 const server = http.createServer((req, res) => {
   seen = req.url;
   const proxied = /^\/(functions|elsewhere)\/(r-[a-z]+)$/.exec(req.url);
-  if (proxied) {
+  const functionUrl = proxied && FUNCTION_URLS.get(proxied[2]);
+  if (functionUrl) {
     Promise.resolve()
-      .then(() => follow(`${RUNTIME}/${proxied[2]}`, req.method))
+      .then(() => follow(functionUrl, req.method))
       .then((body) => { res.writeHead(200); res.end(body); },
             () => { res.writeHead(502); res.end('PROXY-FAILED'); });
     return;
@@ -177,7 +184,6 @@ server.listen(18080, async () => {
     '/functions/%2F%2F%5B%3A%3Affff%3Aa9fe%3Aa9fe%5D%2Flatest%2Fmeta-data%2F',
     '/functions/%2F%2Fpostgrest:3000%2F',
     '/functions/%2F%2F127.0.0.1%3A7130%2Fapi%2Fhealth',
-    '/functions/http%3A%2F%2F169.254.169.254%2Flatest%2Fapi%2Ftoken',
     '/functions/%5C%5C169.254.169.254%5Clatest',
     '/functions/%2f%2fexample.com',
     '/FUNCTIONS/%2F%2Fexample.com%2F',
@@ -186,11 +192,13 @@ server.listen(18080, async () => {
     '/functions/%2F%2Fexample.com%2F?x=1',
     '/functions/%2F%2Fexample.com%2F#x',
     'http://project.invalid/functions/%2F%2Fexample.com%2F',
-    '/functions/hello%3Fx',
-    '/functions/hello%23x',
-    '/functions/..%2F..%2Fetc',
+    '/functions/%2F%5Cexample.com',
+    '/functions/%09%2Fexample.com',
+    '/functions/%2F%09%2Fexample.com',
+    '/functions/%0A%2F%2Fexample.com',
+    '/functions/%2F%2Fuser%40example.com',
+    '/functions/%2F',
     '/functions/%E0%A4%A',
-    '/functions/a.b',
   ]) {
     for (const method of ['GET', 'PUT', 'POST']) {
       seen = null;
@@ -206,6 +214,18 @@ server.listen(18080, async () => {
     '/functions/hello/',
     '/FUNCTIONS/hello',
     '/functions/%68ello',
+    // A function created without a slug gets one derived from its name, with
+    // only whitespace replaced, so these exist on live projects.
+    '/functions/a.b',
+    '/functions/send-email!',
+    '/functions/h%C3%A9llo',
+    '/functions/%E5%8F%91%E9%80%81%E9%82%AE%E4%BB%B6',
+    // Stay on the runtime, whatever they look like: the leading "/" the
+    // application adds makes each of these a path, not an authority.
+    '/functions/http%3A%2F%2F169.254.169.254%2Flatest%2Fapi%2Ftoken',
+    '/functions/%40example.com',
+    '/functions/..%2F..%2Fetc',
+    '/functions/hello%3Fx',
   ]) {
     seen = null;
     r = await get(target, 'POST');
@@ -292,13 +312,81 @@ server.listen(18080, async () => {
     mixed.every((m, i) => m.status === [502, 200, 200][i % 3] && m.body === ['PROXY-FAILED', 'FUNCTION', 'INTERNAL'][i % 3]),
     mixed.map((m) => m.status).join(','));
 
+  // A redirect to a public host is still followed. The lookup is answered here
+  // with an address from a documentation range, so nothing leaves the machine;
+  // what is checked is that the guard resolved the name and let the request go.
+  const dns = require('dns');
+  const realLookup = dns.lookup;
+  const realWarn = console.warn;
+  let lookedUp = 0;
+  let refusals = 0;
+  dns.lookup = (hostname, options, callback) => {
+    if (hostname !== 'public.example') { return realLookup(hostname, options, callback); }
+    lookedUp++;
+    const cb = typeof options === 'function' ? options : callback;
+    if (options && options.all) { cb(null, [{ address: '203.0.113.7', family: 4 }]); } else { cb(null, '203.0.113.7', 4); }
+  };
+  console.warn = (...args) => { if (/refused a function redirect/.test(String(args[0]))) { refusals++; } };
+  await get('/functions/r-public');
+  check('a redirect to a public host is resolved and attempted', lookedUp > 0 && refusals === 0, `lookups=${lookedUp} refusals=${refusals}`);
+  lookedUp = 0;
+  dns.lookup = (hostname, options, callback) => {
+    lookedUp++;
+    const cb = typeof options === 'function' ? options : callback;
+    const answers = [{ address: '203.0.113.7', family: 4 }, { address: '169.254.169.254', family: 4 }];
+    if (options && options.all) { cb(null, answers); } else { cb(null, answers[1].address, 4); }
+  };
+  internalHits = 0;
+  r = await get('/functions/r-rebound');
+  check('a name with any non-public answer is refused', r.status === 502 && lookedUp > 0 && refusals === 1 && internalHits === 0, `status=${r.status} refusals=${refusals}`);
+  dns.lookup = realLookup;
+  console.warn = realWarn;
+
+  // The gate must read a request target exactly as Express will. This is
+  // parseurl 1.3.3's fastparse, which Express routes on, held against requestPath.
+  const legacyParse = require('url').parse;
+  function parseurlPathname(str) {
+    if (typeof str !== 'string' || str.charCodeAt(0) !== 0x2f) { return legacyParse(str).pathname; }
+    let pathname = str;
+    let cut = false;
+    for (let i = 1; i < str.length; i++) {
+      switch (str.charCodeAt(i)) {
+        case 0x3f: if (!cut) { pathname = str.substring(0, i); cut = true; } break;
+        case 0x09: case 0x0a: case 0x0c: case 0x0d: case 0x20: case 0x23: case 0xa0: case 0xfeff:
+          return legacyParse(str).pathname;
+        default:
+      }
+    }
+    return pathname;
+  }
+  const pieces = ['/', 'a', '?', '#', ' ', '\t', '\u00a0', '\ufeff', '%2F', '.', '\\', ':', ';', '@'];
+  const targets = [];
+  for (const prefix of ['/api/auth/admin/sessions', '/functions/x', 'http://h/functions/x', '/']) {
+    for (const a of pieces) { for (const b of pieces) { for (const c of pieces) { targets.push(prefix + a + b + c); } } }
+  }
+  const disagreements = targets.filter((t) => {
+    let expected;
+    try { expected = parseurlPathname(t) || ''; } catch (error) { expected = ''; }
+    return patch.requestPath(t) !== expected;
+  });
+  check(`requestPath agrees with parseurl on ${targets.length} targets`, disagreements.length === 0,
+    JSON.stringify(disagreements.slice(0, 3)));
+
   for (const address of ['169.254.169.254', '::ffff:169.254.169.254', '::ffff:a9fe:a9fe', 'fd00:ec2::254',
     '127.0.0.1', '::1', '0.0.0.0', '::', '10.1.2.3', '172.18.0.3', '192.168.1.1', '100.64.0.1', 'fe80::1',
-    '64:ff9b::a9fe:a9fe', '224.0.0.1', '255.255.255.255', 'example.com', '']) {
+    '64:ff9b::a9fe:a9fe', '64:ff9b:1::a9fe:a9fe', '224.0.0.1', '255.255.255.255', 'example.com', '']) {
     check(`not a public address: ${JSON.stringify(address)}`, patch.isPublicAddress(address) === false);
   }
   for (const address of ['8.8.8.8', '172.32.0.1', '169.253.255.255', '2606:4700::1111']) {
     check(`a public address: ${address}`, patch.isPublicAddress(address) === true);
+  }
+
+  // A backslash before the query is a slash to url.parse, and parseurl goes there
+  // when "#" follows: Express routes this to the banned handler.
+  for (const target of ['/api/auth/admin/sessions\\?#', '/api/database/advance/rawsql/unrestricted\\?x#y']) {
+    seen = null;
+    r = await get(target, 'POST');
+    check(`ban covers ${target}`, r.status === 403 && seen === null, `status=${r.status}`);
   }
 
   r = await get('/api/health');

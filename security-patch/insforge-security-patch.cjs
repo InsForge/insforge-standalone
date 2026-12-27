@@ -21,7 +21,8 @@
  *      checking the slug, and Express decodes the parameter first, so
  *      /functions/%2F%2Fhost%2Fpath makes the application fetch any host it can
  *      reach, the instance metadata service included, with no credentials at
- *      all. Only a well-formed function slug is let through.
+ *      all. A slug is let through only if joining it leaves the URL on the
+ *      runtime's own origin.
  *
  *      The same proxy follows redirects, replaying the caller's method and
  *      headers. A deployed function that answers "307 Location: http://
@@ -57,9 +58,10 @@ const BANNED_SQL_SEGMENTS = ['api', 'database', 'advance', 'rawsql', 'unrestrict
 const HEALTH_SEGMENTS = ['api', 'health'];
 const ADMIN_PASSWORD_LOGIN_SEGMENTS = ['api', 'auth', 'admin', 'sessions'];
 const FUNCTION_PROXY_PREFIX = 'functions';
-// The rule every image has applied when a function is created, so no deployed
-// function has a slug outside it.
-const FUNCTION_SLUG_PATTERN = /^[a-zA-Z0-9_-]+$/;
+// Stand-ins for the functions runtime, which is http on this host or https on
+// Deno Deploy. Only the origin matters: the application joins the slug onto its
+// runtime with the same `new URL('/' + slug, base)`.
+const RUNTIME_STAND_INS = ['http://functions-runtime.invalid', 'https://functions-runtime.invalid'];
 
 const consumedAssertions = new Map();
 
@@ -88,6 +90,7 @@ for (const [prefix, bits] of [
 for (const [prefix, bits] of [
   ['::', 127],
   ['64:ff9b::', 96],
+  ['64:ff9b:1::', 48],
   ['fc00::', 7],
   ['fe80::', 10],
   ['ff00::', 8],
@@ -110,22 +113,31 @@ function pathSegments(requestUrl) {
  * target carrying "#", or an absolute-form one ("GET http://host/path"), which
  * node's HTTP server accepts. Splitting on "?" alone reads those differently
  * from the router, and "/banned/route#" or "http://x/banned/route" walks past
- * the gate. Same branches as parseurl, same parser, so the two cannot disagree.
+ * the gate. Same branches as parseurl 1.3.3, same parser; the test file holds
+ * the two against each other.
  */
 function requestPath(requestUrl) {
   const raw = String(requestUrl || '');
   if (raw.charCodeAt(0) === 0x2f) {
+    let queryAt = -1;
     let originForm = true;
+    // The scan runs past "?": one of the characters below anywhere in the
+    // target sends parseurl to url.parse, which reads the part before the
+    // query differently (a backslash there becomes a slash).
     for (let i = 1; i < raw.length && originForm; i++) {
       switch (raw.charCodeAt(i)) {
         case 0x3f: // ?
-          return raw.slice(0, i);
+          if (queryAt === -1) {
+            queryAt = i;
+          }
+          break;
         case 0x09:
         case 0x0a:
         case 0x0c:
         case 0x0d:
         case 0x20:
         case 0x23: // #
+        case 0xa0:
         case 0xfeff:
           originForm = false;
           break;
@@ -133,7 +145,7 @@ function requestPath(requestUrl) {
       }
     }
     if (originForm) {
-      return raw;
+      return queryAt === -1 ? raw : raw.slice(0, queryAt);
     }
   }
   try {
@@ -144,18 +156,41 @@ function requestPath(requestUrl) {
 }
 
 /**
+ * The path the application will ask the runtime for, or null when the slug
+ * would take the request off the runtime's origin ("//host", "\\host", and
+ * whatever else the URL parser reads as an authority).
+ *
  * Express decodes a route parameter before the application sees it, so the slug
- * has to be judged decoded: "%2F%2Fhost" is one path segment here and "//host"
- * by the time it is joined onto the runtime URL.
+ * is judged decoded: "%2F%2Fhost" is one path segment here and "//host" by the
+ * time it is joined onto the runtime URL.
+ *
+ * Not a character whitelist. An image derives the slug from the function's name
+ * when none is given, replacing only whitespace, so deployed functions can
+ * carry dots, punctuation or non-ASCII letters, and a whitelist would 404 them.
+ * Asking the parser the application uses is also the check that cannot drift
+ * from what the application does.
  */
-function isFunctionSlug(rawSegment) {
+function runtimePathFor(rawSegment) {
   let slug;
   try {
     slug = decodeURIComponent(rawSegment);
   } catch (error) {
-    return false;
+    return null;
   }
-  return FUNCTION_SLUG_PATTERN.test(slug);
+  let pathname = null;
+  for (const base of RUNTIME_STAND_INS) {
+    let target;
+    try {
+      target = new URL('/' + slug, base);
+    } catch (error) {
+      return null;
+    }
+    if (target.origin !== base) {
+      return null;
+    }
+    pathname = target.pathname;
+  }
+  return pathname;
 }
 
 function matchesRoute(segments, route) {
@@ -410,7 +445,7 @@ function guardOutgoing(original, defaultProtocol) {
     }
 
     if (!context.runtimeOrigin) {
-      if (target.pathname !== '/' + context.slug) {
+      if (target.pathname !== context.runtimePath) {
         return original.apply(this, args);
       }
       context.runtimeOrigin = target.origin;
@@ -458,19 +493,14 @@ function installOutgoingGuard() {
 }
 
 /**
- * The slug when this is a /functions/:slug request the gate lets through.
+ * The runtime path when this is a /functions/:slug request the gate lets through.
  */
-function proxiedFunctionSlug(req) {
+function proxiedRuntimePath(req) {
   const segments = pathSegments(req.url);
   if (segments.length !== 2 || segments[0].toLowerCase() !== FUNCTION_PROXY_PREFIX) {
     return null;
   }
-  try {
-    const slug = decodeURIComponent(segments[1]);
-    return FUNCTION_SLUG_PATTERN.test(slug) ? slug : null;
-  } catch (error) {
-    return null;
-  }
+  return runtimePathFor(segments[1]);
 }
 
 function refuse(res, status, message) {
@@ -522,10 +552,11 @@ function handleRequest(req, res) {
     return true;
   }
 
-  // Exactly two segments is what /functions/:slug matches; anything longer is
-  // not the proxy route and the application answers it.
+  // Exactly two segments is what /functions/:slug matches, and every image
+  // registers the proxy as app.all('/functions/:slug') in backend/src/server.ts;
+  // anything longer is not the proxy route and the application answers it.
   if (segments.length === 2 && segments[0].toLowerCase() === FUNCTION_PROXY_PREFIX) {
-    if (!isFunctionSlug(segments[1])) {
+    if (runtimePathFor(segments[1]) === null) {
       console.warn('[security-patch] refused function proxy target:', JSON.stringify(segments[1].slice(0, 200)));
       refuse(res, 404, 'Function not found');
       return true;
@@ -592,9 +623,9 @@ function installGate() {
       if (handled) {
         return;
       }
-      const slug = proxiedFunctionSlug(req);
-      if (slug) {
-        functionProxyContext.run({ slug, runtimeOrigin: null, redirect: null }, () =>
+      const runtimePath = proxiedRuntimePath(req);
+      if (runtimePath) {
+        functionProxyContext.run({ runtimePath, runtimeOrigin: null, redirect: null }, () =>
           listener.call(this, req, res),
         );
         return;
@@ -605,4 +636,4 @@ function installGate() {
 }
 
 // For the test file. Nothing in the container requires this module by name.
-module.exports = { isPublicAddress };
+module.exports = { isPublicAddress, requestPath, runtimePathFor };
