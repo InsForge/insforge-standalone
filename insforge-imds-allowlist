@@ -69,20 +69,39 @@ if command -v flock >/dev/null 2>&1; then
   flock -w 10 9 || { echo "$TAG: lock busy, not rebuilding" >&2; exit 75; }
 fi
 
+# This runs at boot from insforge-imds-guard.service, which is ordered before
+# docker.service. The docker CLI talks to a socket systemd holds open, so a
+# call made then does not fail: it blocks until dockerd is up, and dockerd is
+# waiting for the guard. Neither times out, and the host comes up with no
+# containers. So docker is only asked once its unit is active (a daemon that
+# is not running has no containers to allow anyway), and every runtime call is
+# bounded in case the daemon is up but not answering. No answer is treated as
+# "does not run the app": nothing is allowed, and the next timer tick retries.
+RT_TIMEOUT=${INSFORGE_IMDS_RUNTIME_TIMEOUT:-10}
+runtime_up() {
+  [ "$1" = docker ] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  systemctl is-active --quiet docker.service
+}
+ask() {
+  if command -v timeout >/dev/null 2>&1; then timeout "$RT_TIMEOUT" "$@"; else "$@"; fi
+}
+
 # The runtime is the one that actually runs the app, not merely the first CLI
 # found: a host can have both installed. If neither runs the app, nothing is
 # allowed (the app is down, so nothing legitimate needs IMDS).
 rt=""
 for r in podman docker; do
   command -v "$r" >/dev/null 2>&1 || continue
-  if [ -n "$("$r" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$APP" 2>/dev/null || true)" ]; then
+  runtime_up "$r" || continue
+  if [ -n "$(ask "$r" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$APP" 2>/dev/null || true)" ]; then
     rt=$r; break
   fi
 done
 ips=""
 if [ -n "$rt" ]; then
   for c in $ALLOW; do
-    for ip in $("$rt" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c" 2>/dev/null || true); do
+    for ip in $(ask "$rt" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c" 2>/dev/null || true); do
       [ -n "$ip" ] && ips="$ips $ip"
     done
   done

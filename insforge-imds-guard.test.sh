@@ -96,6 +96,9 @@ for tool in systemctl install; do
   cat > "$STUBS/$tool" <<STUB
 #!/bin/bash
 echo "$tool \$*" >> "\$CALL_LOG"
+# DOCKER_UNIT_DOWN=1 is the host at boot: docker.service queued, not active.
+[ "$tool \$1" = "systemctl is-active" ] && [ "\$DOCKER_UNIT_DOWN" = 1 ] && exit 3
+exit 0
 STUB
 done
 # podman: present but owns no containers. PODMAN_PS_OK=1 makes `podman ps`
@@ -105,8 +108,11 @@ cat > "$STUBS/podman" <<'STUB'
 [ "$1" = ps ] && [ "$PODMAN_PS_OK" = 1 ] && exit 0
 exit 1
 STUB
+# DOCKER_HANG=1 is the CLI against a socket nobody answers yet: it blocks.
 cat > "$STUBS/docker" <<'STUB'
 #!/bin/bash
+echo "docker $*" >> "$CALL_LOG"
+[ "$DOCKER_HANG" = 1 ] && sleep 30
 case "$1" in
   ps)      exit 0 ;;
   inspect) if [ "$2" = -f ] && [ "${3#*IPAddress}" != "$3" ]; then   # allowlist lookup
@@ -256,6 +262,36 @@ FLOCK_RC=1 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1 \
 PODMAN_PS_OK=1 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1
 chain INSFORGE-IMDS | grep -qxF -- "-A INSFORGE-IMDS -s 172.18.0.6/32 -j RETURN" \
   && ok "allowlist picks the runtime that runs the app, not the first CLI found" || bad "allowlist with podman present: $(chain INSFORGE-IMDS)"
+
+# --- 6b. boot: the guard runs before dockerd, and must not wait for it -------
+# Before this was handled, `docker inspect` blocked on the socket-activated
+# daemon that was itself ordered after the guard, and the host never got its
+# containers back after a reboot.
+reset; : > "$CALL_LOG"
+start=$SECONDS
+DOCKER_UNIT_DOWN=1 DOCKER_HANG=1 "$GUARD" apply >/dev/null 2>&1; rc=$?
+took=$((SECONDS - start))
+[ "$rc" = 0 ] && [ "$took" -lt 10 ] \
+  && ok "apply returns at boot while docker.service is not active (${took}s)" || bad "apply at boot: rc=$rc after ${took}s"
+grep -q "^docker " "$CALL_LOG" \
+  && bad "allowlist called the docker CLI while its unit was down: $(grep '^docker ' "$CALL_LOG" | head -1)" || ok "allowlist does not touch the docker CLI while its unit is down"
+[ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
+  && ok "with the runtime down the chain allows nobody" || bad "chain at boot: $(chain INSFORGE-IMDS)"
+"$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1
+chain INSFORGE-IMDS | grep -qxF -- "-A INSFORGE-IMDS -s 172.18.0.6/32 -j RETURN" \
+  && ok "the next run after docker is up allows the app again" || bad "chain after docker came up: $(chain INSFORGE-IMDS)"
+if command -v timeout >/dev/null 2>&1; then
+  start=$SECONDS
+  DOCKER_HANG=1 INSFORGE_IMDS_RUNTIME_TIMEOUT=1 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1; rc=$?
+  took=$((SECONDS - start))
+  [ "$rc" = 0 ] && [ "$took" -lt 10 ] && [ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
+    && ok "a daemon that is up but silent is given up on, and nobody is allowed (${took}s)" || bad "hung daemon: rc=$rc after ${took}s, chain: $(chain INSFORGE-IMDS)"
+else
+  echo "SKIP: no timeout(1) here; the hung-daemon bound is not exercised"
+fi
+grep -q "^TimeoutStartSec=" insforge-imds-guard.service \
+  && ok "the guard unit cannot hold the boot forever" || bad "guard unit has no start timeout"
+
 "$STUBS/iptables" -w 5 -t raw -D INSFORGE-IMDS -j DROP
 "$GUARD" status >/dev/null 2>&1 && bad "status ACTIVE with the chain's DROP missing" || ok "status fails when the chain no longer ends in DROP"
 
