@@ -12,6 +12,10 @@ Before=docker.service insforge-postgres.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# A oneshot has no start timeout by default, and docker.service waits for this
+# unit. Nothing in apply should take seconds; if something ever hangs, fail the
+# unit and let the boot continue rather than hold the runtime down for good.
+TimeoutStartSec=90
 ExecStart=/usr/local/bin/insforge-imds-guard apply
 ExecStop=/usr/local/bin/insforge-imds-guard remove
 
