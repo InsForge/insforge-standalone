@@ -281,17 +281,41 @@ grep -q "^docker " "$CALL_LOG" \
 chain INSFORGE-IMDS | grep -qxF -- "-A INSFORGE-IMDS -s 172.18.0.6/32 -j RETURN" \
   && ok "the next run after docker is up allows the app again" || bad "chain after docker came up: $(chain INSFORGE-IMDS)"
 if command -v timeout >/dev/null 2>&1; then
+  # A runtime that is up but does not answer in time (a thrashing host) is not
+  # the same as an app that is gone: the last good chain stays.
+  APP_RULE_LINE="-A INSFORGE-IMDS -s 172.18.0.6/32 -j RETURN"
+  hung() { DOCKER_HANG=1 INSFORGE_IMDS_RUNTIME_TIMEOUT=1 INSFORGE_IMDS_KEEP_RUNS=2 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1; }
   start=$SECONDS
-  DOCKER_HANG=1 INSFORGE_IMDS_RUNTIME_TIMEOUT=1 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1; rc=$?
+  hung; rc=$?
   took=$((SECONDS - start))
-  [ "$rc" = 0 ] && [ "$took" -lt 10 ] && [ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
-    && ok "a daemon that is up but silent is given up on, and nobody is allowed (${took}s)" || bad "hung daemon: rc=$rc after ${took}s, chain: $(chain INSFORGE-IMDS)"
+  [ "$rc" = 75 ] && [ "$took" -lt 10 ] && chain INSFORGE-IMDS | grep -qxF -- "$APP_RULE_LINE" \
+    && ok "a runtime that does not answer in time keeps the previous allowlist (rc 75, ${took}s)" || bad "hung daemon: rc=$rc after ${took}s, chain: $(chain INSFORGE-IMDS)"
+  hung; rc=$?
+  [ "$rc" = 75 ] && chain INSFORGE-IMDS | grep -qxF -- "$APP_RULE_LINE" \
+    && ok "it is kept for a second unanswered run" || bad "second hung run: rc=$rc, chain: $(chain INSFORGE-IMDS)"
+  hung; rc=$?
+  [ "$rc" = 0 ] && [ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
+    && ok "past the limit of unanswered runs nobody is allowed" || bad "third hung run: rc=$rc, chain: $(chain INSFORGE-IMDS)"
+  "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1
+  chain INSFORGE-IMDS | grep -qxF -- "$APP_RULE_LINE" \
+    && ok "an answer allows the app again" || bad "chain after the runtime answered: $(chain INSFORGE-IMDS)"
+  hung; rc=$?
+  [ "$rc" = 75 ] && chain INSFORGE-IMDS | grep -qxF -- "$APP_RULE_LINE" \
+    && ok "an answer resets the count of unanswered runs" || bad "hung run after an answer: rc=$rc, chain: $(chain INSFORGE-IMDS)"
+  "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1
+  # With no chain to keep there is nothing to fall back on: DROP-only.
+  reset; rm -f "${INSFORGE_IMDS_ALLOWLIST_LOCK%.lock}.unanswered"
+  hung; rc=$?
+  [ "$rc" = 0 ] && [ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
+    && ok "with no chain to keep, an unanswered run allows nobody" || bad "hung run with no chain: rc=$rc, chain: $(chain INSFORGE-IMDS)"
+  "$GUARD" apply >/dev/null 2>&1
   # 0 means "no limit" to timeout(1); it must not switch the bound off.
   start=$SECONDS
   DOCKER_HANG=1 INSFORGE_IMDS_RUNTIME_TIMEOUT=0 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1; rc=$?
   took=$((SECONDS - start))
-  [ "$rc" = 0 ] && [ "$took" -lt 25 ] \
+  [ "$rc" = 75 ] && [ "$took" -lt 25 ] \
     && ok "a runtime timeout of 0 falls back to the default bound (${took}s)" || bad "timeout=0: rc=$rc after ${took}s"
+  "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1
 else
   echo "SKIP: no timeout(1) here; the hung-daemon bound is not exercised"
 fi
