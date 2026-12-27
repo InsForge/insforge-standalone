@@ -78,6 +78,8 @@ fi
 # bounded in case the daemon is up but not answering. No answer is treated as
 # "does not run the app": nothing is allowed, and the next timer tick retries.
 RT_TIMEOUT=${INSFORGE_IMDS_RUNTIME_TIMEOUT:-10}
+# timeout(1) reads 0 as "no limit", which would bring the deadlock back.
+[ "$RT_TIMEOUT" -gt 0 ] 2>/dev/null || RT_TIMEOUT=10
 runtime_up() {
   [ "$1" = docker ] || return 0
   command -v systemctl >/dev/null 2>&1 || return 0

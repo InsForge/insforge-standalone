@@ -286,10 +286,16 @@ if command -v timeout >/dev/null 2>&1; then
   took=$((SECONDS - start))
   [ "$rc" = 0 ] && [ "$took" -lt 10 ] && [ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
     && ok "a daemon that is up but silent is given up on, and nobody is allowed (${took}s)" || bad "hung daemon: rc=$rc after ${took}s, chain: $(chain INSFORGE-IMDS)"
+  # 0 means "no limit" to timeout(1); it must not switch the bound off.
+  start=$SECONDS
+  DOCKER_HANG=1 INSFORGE_IMDS_RUNTIME_TIMEOUT=0 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1; rc=$?
+  took=$((SECONDS - start))
+  [ "$rc" = 0 ] && [ "$took" -lt 25 ] \
+    && ok "a runtime timeout of 0 falls back to the default bound (${took}s)" || bad "timeout=0: rc=$rc after ${took}s"
 else
   echo "SKIP: no timeout(1) here; the hung-daemon bound is not exercised"
 fi
-grep -q "^TimeoutStartSec=" insforge-imds-guard.service \
+grep -qxF "TimeoutStartSec=90" insforge-imds-guard.service \
   && ok "the guard unit cannot hold the boot forever" || bad "guard unit has no start timeout"
 
 "$STUBS/iptables" -w 5 -t raw -D INSFORGE-IMDS -j DROP
