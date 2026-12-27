@@ -96,8 +96,10 @@ runtime_up() {
 KEEP_RUNS=${INSFORGE_IMDS_KEEP_RUNS:-5}
 [ "$KEEP_RUNS" -ge 0 ] 2>/dev/null || KEEP_RUNS=5
 UNANSWERED=${LOCK%.lock}.unanswered
+# -k: a CLI that does not die on SIGTERM is killed two seconds later. Without
+# it timeout(1) waits for the child for ever and the bound is no bound.
 ask() {
-  if command -v timeout >/dev/null 2>&1; then timeout "$RT_TIMEOUT" "$@"; else "$@"; fi
+  if command -v timeout >/dev/null 2>&1; then timeout -k 2 "$RT_TIMEOUT" "$@"; else "$@"; fi
 }
 # lookup <runtime> <format> <container>: the answer in REPLY, empty when the
 # container does not exist. Sets unanswered=1 when the runtime ran out of time
@@ -129,8 +131,9 @@ fi
 
 if [ "$unanswered" = 1 ]; then
   runs=$(( $(cat "$UNANSWERED" 2>/dev/null || echo 0) + 1 )) 2>/dev/null || runs=1
-  if [ "$runs" -le "$KEEP_RUNS" ] && status >/dev/null 2>&1; then
-    echo "$runs" > "$UNANSWERED"
+  # The count is part of the condition: if it cannot be written the limit
+  # cannot be enforced, so the chain is not kept.
+  if [ "$runs" -le "$KEEP_RUNS" ] && status >/dev/null 2>&1 && echo "$runs" 2>/dev/null > "$UNANSWERED"; then
     echo "$TAG: the container runtime did not answer within ${RT_TIMEOUT}s; previous allowlist kept ($runs of $KEEP_RUNS)" >&2
     exit 75
   fi

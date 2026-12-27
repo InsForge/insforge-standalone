@@ -15,6 +15,7 @@ GUARD=$PWD/insforge-imds-guard
 STUBS=$(mktemp -d)
 export IPT_STATE=$STUBS/iptables.state IPT_CHAINS=$STUBS/iptables.chains IPT_LOG=$STUBS/iptables.log CALL_LOG=$STUBS/calls.log
 export DOCKER_MAC="" DOCKER_EXEC_RC=124 DOCKER_EXEC_APP_RC=124 DOCKER_IP=172.18.0.6 DOCKER_VECTOR_IP=172.18.0.5
+export DOCKER_HANG=0 DOCKER_HANG_ON=""
 export NFT_STATE=$STUBS/nft.state NFT_FAIL=0 IPT_RESTORE_FAIL=0 FLOCK_RC=0 PODMAN_PS_OK=0
 export INSFORGE_IMDS_ALLOWLIST=$PWD/insforge-imds-allowlist
 export INSFORGE_IMDS_ALLOWLIST_LOCK=$STUBS/allowlist.lock
@@ -109,10 +110,14 @@ cat > "$STUBS/podman" <<'STUB'
 exit 1
 STUB
 # DOCKER_HANG=1 is the CLI against a socket nobody answers yet: it blocks.
+# DOCKER_HANG=deaf blocks and ignores SIGTERM as well. DOCKER_HANG_ON=<name>
+# blocks only the lookup of that container.
 cat > "$STUBS/docker" <<'STUB'
 #!/bin/bash
 echo "docker $*" >> "$CALL_LOG"
 [ "$DOCKER_HANG" = 1 ] && sleep 30
+[ "$DOCKER_HANG" = deaf ] && { trap '' TERM; exec sleep 30; }
+[ -n "$DOCKER_HANG_ON" ] && [ "${4:-}" = "$DOCKER_HANG_ON" ] && sleep 30
 case "$1" in
   ps)      exit 0 ;;
   inspect) if [ "$2" = -f ] && [ "${3#*IPAddress}" != "$3" ]; then   # allowlist lookup
@@ -285,13 +290,14 @@ if command -v timeout >/dev/null 2>&1; then
   # the same as an app that is gone: the last good chain stays.
   APP_RULE_LINE="-A INSFORGE-IMDS -s 172.18.0.6/32 -j RETURN"
   hung() { DOCKER_HANG=1 INSFORGE_IMDS_RUNTIME_TIMEOUT=1 INSFORGE_IMDS_KEEP_RUNS=2 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1; }
+  before=$(chain INSFORGE-IMDS)
   start=$SECONDS
   hung; rc=$?
   took=$((SECONDS - start))
-  [ "$rc" = 75 ] && [ "$took" -lt 10 ] && chain INSFORGE-IMDS | grep -qxF -- "$APP_RULE_LINE" \
+  [ "$rc" = 75 ] && [ "$took" -lt 10 ] && [ "$(chain INSFORGE-IMDS)" = "$before" ] && echo "$before" | grep -qxF -- "$APP_RULE_LINE" \
     && ok "a runtime that does not answer in time keeps the previous allowlist (rc 75, ${took}s)" || bad "hung daemon: rc=$rc after ${took}s, chain: $(chain INSFORGE-IMDS)"
   hung; rc=$?
-  [ "$rc" = 75 ] && chain INSFORGE-IMDS | grep -qxF -- "$APP_RULE_LINE" \
+  [ "$rc" = 75 ] && [ "$(chain INSFORGE-IMDS)" = "$before" ] \
     && ok "it is kept for a second unanswered run" || bad "second hung run: rc=$rc, chain: $(chain INSFORGE-IMDS)"
   hung; rc=$?
   [ "$rc" = 0 ] && [ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
@@ -308,6 +314,27 @@ if command -v timeout >/dev/null 2>&1; then
   hung; rc=$?
   [ "$rc" = 0 ] && [ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
     && ok "with no chain to keep, an unanswered run allows nobody" || bad "hung run with no chain: rc=$rc, chain: $(chain INSFORGE-IMDS)"
+  # The app answered and the log shipper's lookup did not: half an answer is
+  # no answer, and the app's address must not be let in on its own.
+  reset; rm -f "${INSFORGE_IMDS_ALLOWLIST_LOCK%.lock}.unanswered"
+  DOCKER_HANG_ON=insforge-vector INSFORGE_IMDS_RUNTIME_TIMEOUT=1 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1; rc=$?
+  [ "$rc" = 0 ] && [ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
+    && ok "an answer that stops halfway is discarded whole" || bad "partial answer: rc=$rc, chain: $(chain INSFORGE-IMDS)"
+  "$GUARD" apply >/dev/null 2>&1
+  # A CLI that ignores SIGTERM is killed, not waited for.
+  start=$SECONDS
+  DOCKER_HANG=deaf INSFORGE_IMDS_RUNTIME_TIMEOUT=1 "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1; rc=$?
+  took=$((SECONDS - start))
+  [ "$rc" = 75 ] && [ "$took" -lt 10 ] \
+    && ok "a runtime CLI that ignores SIGTERM is still bounded (${took}s)" || bad "deaf CLI: rc=$rc after ${took}s"
+  "$INSFORGE_IMDS_ALLOWLIST" >/dev/null 2>&1
+  # If the count of unanswered runs cannot be written, the limit cannot be
+  # enforced, so nothing is kept.
+  mkdir "${INSFORGE_IMDS_ALLOWLIST_LOCK%.lock}.unanswered"
+  hung; rc=$?
+  [ "$rc" = 0 ] && [ "$(chain INSFORGE-IMDS)" = "-A INSFORGE-IMDS -j DROP" ] \
+    && ok "an unwritable count falls closed instead of keeping the chain" || bad "unwritable count: rc=$rc, chain: $(chain INSFORGE-IMDS)"
+  rmdir "${INSFORGE_IMDS_ALLOWLIST_LOCK%.lock}.unanswered"
   "$GUARD" apply >/dev/null 2>&1
   # 0 means "no limit" to timeout(1); it must not switch the bound off.
   start=$SECONDS
