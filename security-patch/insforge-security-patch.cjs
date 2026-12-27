@@ -6,7 +6,7 @@
  * NODE_OPTIONS=--require, so it gates requests ahead of the application's own
  * router and needs nothing from the image it is patching.
  *
- * It closes two holes:
+ * It closes four holes:
  *
  *   1. GET /api/auth/oauth/shared/callback/:state accepted a base64 `payload`
  *      query parameter as authenticated identity, so anyone could mint a session
@@ -17,14 +17,26 @@
  *   2. POST /api/database/advance/rawsql/unrestricted executes SQL as the
  *      database superuser. Refused outright.
  *
+ *   3. /functions/:slug forwards to `new URL('/' + slug, runtime)` without
+ *      checking the slug, and Express decodes the parameter first, so
+ *      /functions/%2F%2Fhost%2Fpath makes the application fetch any host it can
+ *      reach, the instance metadata service included, with no credentials at
+ *      all. Only a well-formed function slug is let through.
+ *
+ *   4. POST /api/auth/admin/sessions signs in with ADMIN_EMAIL and
+ *      ADMIN_PASSWORD, which every cloud instance is provisioned with and the
+ *      cloud never uses: the dashboard signs in through
+ *      /api/auth/admin/sessions/exchange. Refused outright.
+ *
  * Pure node builtins: it is required before the application's node_modules are
  * on any resolution path, and it has to work on every image version in the fleet.
  */
 
 const crypto = require('crypto');
 const http = require('http');
+const url = require('url');
 
-const PATCH_VERSION = '1';
+const PATCH_VERSION = '2';
 const IDENTITY_TOKEN_TYPE = 'shared_oauth_identity';
 // Bounds the replay window and the consumed-assertion map when an assertion
 // arrives with a longer life than the cloud signs; loose enough for clock skew.
@@ -32,6 +44,11 @@ const MAX_IDENTITY_LIFETIME_MS = 10 * 60 * 1000;
 const SHARED_CALLBACK_SEGMENTS = ['api', 'auth', 'oauth', 'shared', 'callback'];
 const BANNED_SQL_SEGMENTS = ['api', 'database', 'advance', 'rawsql', 'unrestricted'];
 const HEALTH_SEGMENTS = ['api', 'health'];
+const ADMIN_PASSWORD_LOGIN_SEGMENTS = ['api', 'auth', 'admin', 'sessions'];
+const FUNCTION_PROXY_PREFIX = 'functions';
+// The rule every image has applied when a function is created, so no deployed
+// function has a slug outside it.
+const FUNCTION_SLUG_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
 const consumedAssertions = new Map();
 
@@ -41,7 +58,61 @@ const consumedAssertions = new Map();
  * Segments are compared folded but returned raw: the state is a JWT and case matters.
  */
 function pathSegments(requestUrl) {
-  return String(requestUrl || '').split('?')[0].split('/').filter(Boolean);
+  return requestPath(requestUrl).split('/').filter(Boolean);
+}
+
+/**
+ * The path Express will route on. It gets that from parseurl, which cuts an
+ * origin-form target at "?" and hands anything else to the legacy url.parse: a
+ * target carrying "#", or an absolute-form one ("GET http://host/path"), which
+ * node's HTTP server accepts. Splitting on "?" alone reads those differently
+ * from the router, and "/banned/route#" or "http://x/banned/route" walks past
+ * the gate. Same branches as parseurl, same parser, so the two cannot disagree.
+ */
+function requestPath(requestUrl) {
+  const raw = String(requestUrl || '');
+  if (raw.charCodeAt(0) === 0x2f) {
+    let originForm = true;
+    for (let i = 1; i < raw.length && originForm; i++) {
+      switch (raw.charCodeAt(i)) {
+        case 0x3f: // ?
+          return raw.slice(0, i);
+        case 0x09:
+        case 0x0a:
+        case 0x0c:
+        case 0x0d:
+        case 0x20:
+        case 0x23: // #
+        case 0xfeff:
+          originForm = false;
+          break;
+        default:
+      }
+    }
+    if (originForm) {
+      return raw;
+    }
+  }
+  try {
+    return url.parse(raw).pathname || '';
+  } catch (error) {
+    return '';
+  }
+}
+
+/**
+ * Express decodes a route parameter before the application sees it, so the slug
+ * has to be judged decoded: "%2F%2Fhost" is one path segment here and "//host"
+ * by the time it is joined onto the runtime URL.
+ */
+function isFunctionSlug(rawSegment) {
+  let slug;
+  try {
+    slug = decodeURIComponent(rawSegment);
+  } catch (error) {
+    return false;
+  }
+  return FUNCTION_SLUG_PATTERN.test(slug);
 }
 
 function matchesRoute(segments, route) {
@@ -214,6 +285,23 @@ function handleRequest(req, res) {
     return true;
   }
 
+  if (method === 'POST' && matchesRoute(segments, ADMIN_PASSWORD_LOGIN_SEGMENTS)) {
+    console.warn('[security-patch] refused admin password sign-in');
+    refuse(res, 403, 'Password sign-in is disabled on this project. Sign in through the InsForge dashboard.');
+    return true;
+  }
+
+  // Exactly two segments is what /functions/:slug matches; anything longer is
+  // not the proxy route and the application answers it.
+  if (segments.length === 2 && segments[0].toLowerCase() === FUNCTION_PROXY_PREFIX) {
+    if (!isFunctionSlug(segments[1])) {
+      console.warn('[security-patch] refused function proxy target:', JSON.stringify(segments[1].slice(0, 200)));
+      refuse(res, 404, 'Function not found');
+      return true;
+    }
+    return false;
+  }
+
   if (matchesRoute(segments, HEALTH_SEGMENTS)) {
     res.setHeader('X-InsForge-Security-Patch', PATCH_VERSION);
     return false;
@@ -261,9 +349,10 @@ function installGate() {
       try {
         handled = handleRequest(req, res);
       } catch (error) {
-        // A fault in the gate must not take the request path down with it. The two
-        // guarded routes still fail closed: the SQL ban is checked before anything
-        // that can throw, and the callback gate rejects rather than falling through.
+        // A fault in the gate must not take the request path down with it. The
+        // guarded routes still fail closed: the SQL ban, the password sign-in ban
+        // and the function slug check run before anything that can throw, and the
+        // callback gate rejects rather than falling through.
         console.error('[security-patch] gate error:', error && error.message);
         refuse(res, 500, 'Internal Server Error');
         return;
