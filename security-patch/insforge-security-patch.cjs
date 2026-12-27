@@ -28,8 +28,15 @@
  *      headers. A deployed function that answers "307 Location: http://
  *      169.254.169.254/latest/api/token" therefore walks the application onto
  *      the metadata service too. The inbound gate cannot see that hop, so the
- *      patch also watches the application's outgoing requests: a redirect that
- *      a function hands the proxy is followed only to a public address.
+ *      patch also watches the application's outgoing requests: once the proxy
+ *      has called the function, anything else that request sends may only go
+ *      to the runtime or to a public address.
+ *
+ *      This half works through http.request and https.request, which is what
+ *      node-fetch uses and node-fetch is what the proxy uses in every image up
+ *      to v2.3.5. A proxy built on the global fetch would not pass through it;
+ *      the patch says so in the log the first time it sees a proxy request
+ *      that made no call it recognised.
  *
  *   4. POST /api/auth/admin/sessions signs in with ADMIN_EMAIL and
  *      ADMIN_PASSWORD, which every cloud instance is provisioned with and the
@@ -405,32 +412,59 @@ function withOptions(args, extra) {
 }
 
 /**
- * Remember where a response redirects, so the request that follows it can be
- * recognised. Prepended: a callback handed to http.request is already
- * listening by the time this runs, and the target has to be known before any
- * listener acts on the redirect.
+ * An agent whose connection fails instead of connecting. The refusal then
+ * reaches the caller as the request's 'error' event, like any failed request,
+ * wherever the caller made the request from: thrown out of http.request it
+ * would be an uncaught exception for a client that follows redirects from an
+ * event handler. An agent because http.request ignores a createConnection
+ * option whenever it has one.
  */
-function trackRedirect(request, target, context) {
-  request.prependListener('response', (response) => {
-    const location = response.headers && response.headers.location;
-    context.redirect = null;
-    if (response.statusCode >= 300 && response.statusCode < 400 && typeof location === 'string') {
-      try {
-        context.redirect = new URL(location, target).href;
-      } catch (error) {
-        // Not a URL the caller can follow either.
-      }
+function refusingAgent(host, protocol) {
+  const agent = new http.Agent({ keepAlive: false });
+  agent.protocol = protocol;
+  agent.createConnection = () => {
+    const socket = new net.Socket();
+    const error = redirectRefused(host);
+    process.nextTick(() => socket.destroy(error));
+    return socket;
+  };
+  return agent;
+}
+
+/**
+ * An agent that opens a new connection, so the lookup always runs: a pooled
+ * socket would be reused without one. Keeps what the caller's agent was
+ * configured with (CA bundle, client certificate) where it can.
+ */
+function freshAgent(args) {
+  const first = args[0];
+  const options = typeof first === 'string' || first instanceof URL ? args[1] : first;
+  const given = options && typeof options === 'object' ? options.agent : null;
+  if (given && typeof given === 'object' && given.options && typeof given.constructor === 'function') {
+    try {
+      return new given.constructor({ ...given.options, keepAlive: false });
+    } catch (error) {
+      // An agent this cannot rebuild; a default one still connects.
     }
-  });
+  }
+  return false;
 }
 
 /**
  * Wrap http.request / https.request / .get. Outside a function proxy request
  * this is a pass-through. Inside one it leaves alone everything up to and
- * including the call to the function itself, then holds each request that
- * follows a redirect in that chain to the runtime's own origin or a public
- * address. The application's other traffic, including its own calls to the
- * metadata service for AWS credentials, is never in that chain.
+ * including the call to the function itself. From then on the only thing the
+ * proxy has left to send is a redirect the function handed it, so every later
+ * request in that context is held to the runtime's own origin or a public
+ * address.
+ *
+ * Deliberately not "the request whose URL matches the Location header": the
+ * client decides what URL a Location means (node-fetch joins duplicate headers
+ * where node keeps the first), and a guard that has to guess the same way
+ * falls open the moment the two differ.
+ *
+ * The application's own traffic, its metadata calls for AWS credentials
+ * included, is made outside any proxy request and never reaches this.
  */
 function guardOutgoing(original, defaultProtocol) {
   return function guardedRequest(...args) {
@@ -440,40 +474,47 @@ function guardOutgoing(original, defaultProtocol) {
     }
 
     const target = outgoingUrl(args, defaultProtocol);
-    if (!target) {
+    if (!context.runtimeOrigin) {
+      if (target && target.pathname === context.runtimePath) {
+        context.runtimeOrigin = target.origin;
+      }
       return original.apply(this, args);
     }
 
-    if (!context.runtimeOrigin) {
-      if (target.pathname !== context.runtimePath) {
+    if (!target) {
+      return original.apply(this, withOptions(args, { agent: refusingAgent('an unreadable target', defaultProtocol) }));
+    }
+    if (target.origin === context.runtimeOrigin) {
+      return original.apply(this, args);
+    }
+
+    const host = target.hostname.replace(/^\[|\]$/g, '');
+    if (net.isIP(host)) {
+      if (isPublicAddress(host)) {
         return original.apply(this, args);
       }
-      context.runtimeOrigin = target.origin;
-      const request = original.apply(this, args);
-      trackRedirect(request, target, context);
-      return request;
+      return original.apply(this, withOptions(args, { agent: refusingAgent(host, target.protocol) }));
     }
-
-    if (context.redirect !== target.href) {
-      return original.apply(this, args);
-    }
-    context.redirect = null;
-
-    let request;
-    if (target.origin === context.runtimeOrigin) {
-      request = original.apply(this, args);
-    } else {
-      const host = target.hostname.replace(/^\[|\]$/g, '');
-      if (net.isIP(host) && !isPublicAddress(host)) {
-        throw redirectRefused(host);
-      }
-      // A fresh connection, so the lookup below always runs: a pooled socket
-      // would be reused without one.
-      request = original.apply(this, withOptions(args, { lookup: publicOnlyLookup, agent: false }));
-    }
-    trackRedirect(request, target, context);
-    return request;
+    return original.apply(this, withOptions(args, { lookup: publicOnlyLookup, agent: freshAgent(args) }));
   };
+}
+
+/**
+ * A proxy request that finished without a call the guard recognised as the one
+ * to the function: either the application failed before making it, or this
+ * image's proxy does not go through http.request and the redirect half of the
+ * guard is not in effect. Said once, so the second case shows up in the log.
+ */
+let unrecognisedProxyReported = false;
+function reportUnrecognisedProxy(context) {
+  if (context.runtimeOrigin || unrecognisedProxyReported) {
+    return;
+  }
+  unrecognisedProxyReported = true;
+  console.warn(
+    '[security-patch] a /functions request completed without a recognised call to the functions runtime;',
+    'if this image proxies functions some other way than http.request, function redirects are not being checked',
+  );
 }
 
 function installOutgoingGuard() {
@@ -625,9 +666,9 @@ function installGate() {
       }
       const runtimePath = proxiedRuntimePath(req);
       if (runtimePath) {
-        functionProxyContext.run({ runtimePath, runtimeOrigin: null, redirect: null }, () =>
-          listener.call(this, req, res),
-        );
+        const context = { runtimePath, runtimeOrigin: null };
+        res.once('finish', () => reportUnrecognisedProxy(context));
+        functionProxyContext.run(context, () => listener.call(this, req, res));
         return;
       }
       listener.call(this, req, res);

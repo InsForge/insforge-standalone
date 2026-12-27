@@ -40,6 +40,11 @@ const REDIRECTS = {
   '/r-decimal': [307, 'http://2130706433:18082/x'],
   '/r-same': [302, '/r-ok'],
   '/r-chain': [302, '/r-internal'],
+  // Two Location headers. node keeps the first; a fetch client joins them with
+  // ", " and follows that, so the two disagree about where each of these leads.
+  // The first joins into a path on the runtime, the second into the internal host.
+  '/r-dual': [307, ['/r-ok', `${INTERNAL}/latest/api/token`]],
+  '/r-dualinternal': [307, [`${INTERNAL}/latest/api/token`, 'x']],
   // Resolves only under the lookup the public-host checks install below.
   '/r-public': [302, 'http://public.example:18082/x'],
   '/r-rebound': [302, 'http://public.example:18082/x'],
@@ -58,22 +63,37 @@ let internalHits = 0;
 http.createServer((req, res) => { internalHits++; res.end('INTERNAL'); }).listen(18082).unref();
 
 // Follows redirects the way node-fetch does: a new request, issued from the
-// response handler of the one that redirected.
-function follow(target, method, hops = 0) {
-  return new Promise((resolve, reject) => {
-    const req = http.request(target, { method, timeout: 2000 }, (res) => {
-      const location = res.headers.location;
-      if (res.statusCode >= 300 && res.statusCode < 400 && location && hops < 5) {
-        res.resume();
-        resolve(follow(new URL(location, target).href, method, hops + 1));
-        return;
-      }
-      let body = ''; res.on('data', (c) => body += c); res.on('end', () => resolve(body));
-    });
-    req.on('timeout', () => req.destroy(new Error('timeout')));
-    req.on('error', reject);
-    req.end();
-  });
+// response handler of the one that redirected, to the Location a fetch client
+// reads (duplicate headers joined with ", "). Callback style on purpose: the
+// follow-up is not made inside a promise, so a refusal thrown out of
+// http.request would be an uncaught exception here and end the run.
+function locationOf(res) {
+  const values = [];
+  for (let i = 0; i < res.rawHeaders.length; i += 2) {
+    if (res.rawHeaders[i].toLowerCase() === 'location') { values.push(res.rawHeaders[i + 1]); }
+  }
+  return values.length ? values.join(', ') : null;
+}
+function followTo(target, method, hops, done) {
+  const onResponse = (res) => {
+    const location = locationOf(res);
+    if (res.statusCode >= 300 && res.statusCode < 400 && location && hops < 5) {
+      res.resume();
+      followTo(new URL(location, target).href, method, hops + 1, done);
+      return;
+    }
+    let body = ''; res.on('data', (c) => body += c); res.on('end', () => done(null, body));
+  };
+  // GET goes through http.get, which the patch wraps separately from http.request.
+  const req = method === 'GET'
+    ? http.get(target, { timeout: 2000 }, onResponse)
+    : http.request(target, { method, timeout: 2000 }, onResponse);
+  req.on('timeout', () => req.destroy(new Error('timeout')));
+  req.on('error', (error) => done(error));
+  if (method !== 'GET') { req.end(); }
+}
+function follow(target, method) {
+  return new Promise((resolve, reject) => followTo(target, method, 0, (error, body) => (error ? reject(error) : resolve(body))));
 }
 
 // The "application" underneath: records what URL it was handed. Slugs starting
@@ -278,7 +298,7 @@ server.listen(18080, async () => {
   check('callback gate covers an absolute-form target', r.status !== 200 && seen === null, `status=${r.status}`);
 
   // A function that redirects the proxy somewhere the caller could not go.
-  for (const slug of ['r-internal', 'r-name', 'r-metadata', 'r-mapped', 'r-decimal', 'r-chain']) {
+  for (const slug of ['r-internal', 'r-name', 'r-metadata', 'r-mapped', 'r-decimal', 'r-chain', 'r-dualinternal']) {
     for (const method of ['GET', 'PUT']) {
       internalHits = 0;
       r = await get(`/functions/${slug}`, method);
@@ -289,6 +309,10 @@ server.listen(18080, async () => {
 
   r = await get('/functions/r-ok');
   check('a function that answers is proxied', r.status === 200 && r.body === 'FUNCTION', `status=${r.status}`);
+  internalHits = 0;
+  r = await get('/functions/r-dual');
+  check('duplicate Location headers that join into a runtime path stay on the runtime',
+    r.status === 200 && r.body === 'FUNCTION' && internalHits === 0, `status=${r.status} hits=${internalHits}`);
   r = await get('/functions/r-same');
   check('a redirect within the runtime is followed', r.status === 200 && r.body === 'FUNCTION', `status=${r.status}`);
 
